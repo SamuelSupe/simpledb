@@ -1140,3 +1140,365 @@ async fn cd04_cd05_cd06_cd07_cd08_distributed_lock_safety_regressions() {
         "CD-04: committing lost-lease transaction must return WriterFenced, got {commit_err:?}"
     );
 }
+
+#[tokio::test]
+async fn non_default_tenant_sharded_quota_leasing_shrink_growth_and_zero_cap() {
+    let (_tmp, mgr) = make_mgr(30).await;
+    let mut t = TenantContext::default_tenant();
+    t.tenant_id = 42;
+    t.tenant_slug = "acme".into();
+    t.quota.max_active_txns = 32;
+
+    // 1. Exact cap enforcement at 32 (mixed RO + RW).
+    let mut toks = Vec::new();
+    for i in 0..32usize {
+        let ro = i % 2 == 0;
+        let (tok, _) = mgr.begin(&t, IsolationLevel::RepeatableRead, ro).unwrap();
+        toks.push(tok.tx_id);
+    }
+    assert_eq!(mgr.active_tenant_txn_count(42), 32);
+    assert_eq!(mgr.active_tenant_rw_txn_count(42), 16);
+    assert!(matches!(
+        mgr.begin(&t, IsolationLevel::RepeatableRead, false),
+        Err(DbError::RateLimited(_))
+    ));
+
+    // 2. Roll back 16 (8 RO + 8 RW) -> next 16 succeed via reserve reuse/reclamation.
+    for id in toks.drain(..16) {
+        mgr.rollback(42, id).await.unwrap();
+    }
+    assert_eq!(mgr.active_tenant_txn_count(42), 16);
+    assert_eq!(mgr.active_tenant_rw_txn_count(42), 8);
+    for _ in 0..16 {
+        let (tok, _) = mgr.begin(&t, IsolationLevel::RepeatableRead, false).unwrap();
+        toks.push(tok.tx_id);
+    }
+    assert_eq!(mgr.active_tenant_txn_count(42), 32);
+    assert_eq!(mgr.active_tenant_rw_txn_count(42), 24);
+    assert!(matches!(
+        mgr.begin(&t, IsolationLevel::RepeatableRead, true),
+        Err(DbError::RateLimited(_))
+    ));
+
+    // 3. Dynamic quota shrink (32 -> 8): immediate rejection, then exact cap at 8 once drained below.
+    t.quota.max_active_txns = 8;
+    assert!(matches!(
+        mgr.begin(&t, IsolationLevel::RepeatableRead, false),
+        Err(DbError::RateLimited(_))
+    ));
+    for id in toks.drain(..25) {
+        mgr.rollback(42, id).await.unwrap();
+    }
+    assert_eq!(mgr.active_tenant_txn_count(42), 7);
+    let (tok8, _) = mgr.begin(&t, IsolationLevel::RepeatableRead, false).unwrap();
+    toks.push(tok8.tx_id);
+    assert_eq!(mgr.active_tenant_txn_count(42), 8);
+    assert!(matches!(
+        mgr.begin(&t, IsolationLevel::RepeatableRead, false),
+        Err(DbError::RateLimited(_))
+    ));
+
+    // 4. Dynamic quota growth (8 -> 64): admit 56 more up to exact cap 64.
+    t.quota.max_active_txns = 64;
+    for _ in 0..56 {
+        let (tok, _) = mgr.begin(&t, IsolationLevel::RepeatableRead, true).unwrap();
+        toks.push(tok.tx_id);
+    }
+    assert_eq!(mgr.active_tenant_txn_count(42), 64);
+    assert!(matches!(
+        mgr.begin(&t, IsolationLevel::RepeatableRead, true),
+        Err(DbError::RateLimited(_))
+    ));
+
+    // 5. Dynamic shrink to 0: rejects normal txns, bypass still works, and growth back to 16 has no reserve leak.
+    t.quota.max_active_txns = 0;
+    assert!(matches!(
+        mgr.begin(&t, IsolationLevel::RepeatableRead, true),
+        Err(DbError::RateLimited(_))
+    ));
+    for id in toks.drain(..) {
+        mgr.rollback(42, id).await.unwrap();
+    }
+    assert_eq!(mgr.active_tenant_txn_count(42), 0);
+    assert_eq!(mgr.active_tenant_rw_txn_count(42), 0);
+    assert!(matches!(
+        mgr.begin(&t, IsolationLevel::RepeatableRead, false),
+        Err(DbError::RateLimited(_))
+    ));
+    let bypass = mgr
+        .begin_ephemeral_internal(&t, IsolationLevel::RepeatableRead, false)
+        .unwrap();
+    assert_eq!(mgr.active_tenant_txn_count(42), 1);
+    assert_eq!(mgr.active_tenant_rw_txn_count(42), 1);
+    mgr.rollback_ephemeral(bypass);
+    assert_eq!(mgr.active_tenant_txn_count(42), 0);
+    assert_eq!(mgr.active_tenant_rw_txn_count(42), 0);
+
+    t.quota.max_active_txns = 16;
+    for _ in 0..16 {
+        let (tok, _) = mgr.begin(&t, IsolationLevel::RepeatableRead, false).unwrap();
+        toks.push(tok.tx_id);
+    }
+    assert!(matches!(
+        mgr.begin(&t, IsolationLevel::RepeatableRead, false),
+        Err(DbError::RateLimited(_))
+    ));
+    for id in toks {
+        mgr.rollback(42, id).await.unwrap();
+    }
+    assert_eq!(mgr.active_txn_count(), 0);
+    assert_eq!(mgr.active_tenant_txn_count(42), 0);
+    assert_eq!(mgr.active_tenant_rw_txn_count(42), 0);
+}
+
+#[tokio::test]
+async fn multithreaded_non_default_tenant_quota_stress_exact_cap_and_watermarks() {
+    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+    let (_tmp, mgr) = make_mgr(30).await;
+    let tenants: Vec<TenantContext> = [1u64, 10, 20, 30]
+        .into_iter()
+        .map(|tid| {
+            let mut tc = TenantContext::default_tenant();
+            tc.tenant_id = tid;
+            tc.tenant_slug = format!("t-{tid}");
+            tc.quota.max_active_txns = 128;
+            tc
+        })
+        .collect();
+
+    // Phase 1: Multi-threaded exact cap & full utilization across default + 3 non-default tenants.
+    for tc in &tenants {
+        let barrier = Arc::new(Barrier::new(16));
+        let mut handles = Vec::new();
+        for w in 0..16usize {
+            let m = mgr.clone();
+            let t = tc.clone();
+            let b = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                let mut admitted = Vec::new();
+                for i in 0..32usize {
+                    let ro = (w + i) % 3 == 0;
+                    if let Ok((tok, _)) = m.begin(&t, IsolationLevel::RepeatableRead, ro) {
+                        admitted.push((tok.tx_id, ro));
+                    }
+                }
+                admitted
+            }));
+        }
+        let mut all = Vec::new();
+        for h in handles {
+            all.extend(h.join().unwrap());
+        }
+        let rw_expected = all.iter().filter(|(_, ro)| !*ro).count() as u32;
+        assert_eq!(
+            all.len(),
+            128,
+            "tenant {} must utilize full quota=128 without over-admission (got {})",
+            tc.tenant_id,
+            all.len()
+        );
+        assert_eq!(mgr.active_tenant_txn_count(tc.tenant_id), 128);
+        assert_eq!(mgr.active_tenant_rw_txn_count(tc.tenant_id), rw_expected);
+        for (id, _) in all {
+            mgr.rollback(tc.tenant_id, id).await.unwrap();
+        }
+        assert_eq!(mgr.active_tenant_txn_count(tc.tenant_id), 0);
+        assert_eq!(mgr.active_tenant_rw_txn_count(tc.tenant_id), 0);
+    }
+
+    // Phase 2: Independent per-tenant min_active_rw_snapshot_lsn_for_tenant & global min_active_snapshot_lsn.
+    let sc10 = mgr.scoped_storage(10);
+    let sc20 = mgr.scoped_storage(20);
+    let (tok_ro_10, ro_10_lsn) = mgr
+        .begin(&tenants[1], IsolationLevel::RepeatableRead, true)
+        .unwrap();
+    let lsn1 = sc10
+        .commit_ops(
+            vec![WriteOp::Put {
+                key: encode_row_key(10, 1, &[Datum::Int64(1)]),
+                value: Bytes::from_static(b"v1"),
+            }],
+            Durability::Sync,
+        )
+        .await
+        .unwrap();
+    assert!(lsn1 > ro_10_lsn);
+    // RO tx on tenant 10 pins global snapshot watermark, but NOT RW watermark for tenant 10 or 20!
+    assert_eq!(mgr.min_active_snapshot_lsn(), ro_10_lsn);
+    assert_eq!(mgr.min_active_rw_snapshot_lsn_for_tenant(10), lsn1);
+    assert_eq!(mgr.min_active_rw_snapshot_lsn_for_tenant(20), lsn1);
+
+    let (tok_rw_10, rw_10_lsn) = mgr
+        .begin(&tenants[1], IsolationLevel::RepeatableRead, false)
+        .unwrap();
+    let lsn2 = sc20
+        .commit_ops(
+            vec![WriteOp::Put {
+                key: encode_row_key(20, 1, &[Datum::Int64(2)]),
+                value: Bytes::from_static(b"v2"),
+            }],
+            Durability::Sync,
+        )
+        .await
+        .unwrap();
+    assert!(lsn2 > rw_10_lsn);
+    let (tok_rw_20, rw_20_lsn) = mgr
+        .begin(&tenants[2], IsolationLevel::RepeatableRead, false)
+        .unwrap();
+    let lsn3 = sc20
+        .commit_ops(
+            vec![WriteOp::Put {
+                key: encode_row_key(20, 1, &[Datum::Int64(3)]),
+                value: Bytes::from_static(b"v3"),
+            }],
+            Durability::Sync,
+        )
+        .await
+        .unwrap();
+    assert!(lsn3 > rw_20_lsn);
+
+    // Tenant 10 RW pinned at rw_10_lsn; tenant 20 RW pinned at rw_20_lsn; tenant 30 unpinned at lsn3!
+    assert_eq!(mgr.min_active_rw_snapshot_lsn_for_tenant(10), rw_10_lsn);
+    assert_eq!(mgr.min_active_rw_snapshot_lsn_for_tenant(20), rw_20_lsn);
+    assert_eq!(mgr.min_active_rw_snapshot_lsn_for_tenant(30), lsn3);
+    assert_eq!(mgr.min_active_rw_snapshot_lsn(), rw_10_lsn);
+    assert_eq!(mgr.min_active_snapshot_lsn(), ro_10_lsn);
+
+    mgr.rollback(10, tok_rw_10.tx_id).await.unwrap();
+    assert_eq!(mgr.min_active_rw_snapshot_lsn_for_tenant(10), lsn3);
+    assert_eq!(mgr.min_active_rw_snapshot_lsn(), rw_20_lsn);
+    mgr.rollback(20, tok_rw_20.tx_id).await.unwrap();
+    assert_eq!(mgr.min_active_rw_snapshot_lsn_for_tenant(20), lsn3);
+    assert_eq!(mgr.min_active_rw_snapshot_lsn(), lsn3);
+    mgr.rollback(10, tok_ro_10.tx_id).await.unwrap();
+    assert_eq!(mgr.min_active_snapshot_lsn(), lsn3);
+
+    // Phase 3: Heavy multi-threaded churn with dynamic quota oscillation + remove_tenant races.
+    let stop = Arc::new(AtomicBool::new(false));
+    let dyn_quota = Arc::new(AtomicU32::new(64));
+    let mut churn = Vec::new();
+    for worker in 0..12usize {
+        let m = mgr.clone();
+        let stop_c = stop.clone();
+        let q_c = dyn_quota.clone();
+        churn.push(std::thread::spawn(move || {
+            let tid = 100 + (worker as u64 % 4);
+            let mut tc = TenantContext::default_tenant();
+            tc.tenant_id = tid;
+            tc.tenant_slug = format!("churn-{tid}");
+            for iter in 0..400usize {
+                if stop_c.load(Ordering::Relaxed) {
+                    break;
+                }
+                tc.quota.max_active_txns = q_c.load(Ordering::Acquire);
+                let ro = (worker + iter) % 2 == 0;
+                let tx = if iter % 17 == 0 {
+                    m.begin_ephemeral_internal(&tc, IsolationLevel::RepeatableRead, ro)
+                        .ok()
+                } else {
+                    m.begin_ephemeral(&tc, IsolationLevel::RepeatableRead, ro)
+                        .ok()
+                };
+                if let Some(tx) = tx {
+                    let rts = tx.read_ts;
+                    assert!(
+                        m.active_tenant_txn_count(tid) >= 1,
+                        "active tx must be counted for tenant {tid}"
+                    );
+                    if !ro {
+                        assert!(
+                            m.active_tenant_rw_txn_count(tid) >= 1,
+                            "active rw tx must be counted for tenant {tid}"
+                        );
+                        assert!(
+                            m.min_active_rw_snapshot_lsn_for_tenant(tid) <= rts,
+                            "tenant RW watermark must not advance past active tx read_ts"
+                        );
+                    }
+                    assert!(
+                        m.min_active_snapshot_lsn() <= rts,
+                        "global snapshot watermark must not advance past active tx read_ts"
+                    );
+                    if iter % 53 == 0 {
+                        m.remove_tenant(tid);
+                    }
+                    m.rollback_ephemeral(tx);
+                }
+            }
+        }));
+    }
+    // Concurrently oscillate quota across shrink/growth/zero boundaries while workers churn.
+    let q_sched = [64u32, 8, 128, 0, 16, 4, 96, 1, 32];
+    for &q in q_sched.iter().cycle().take(36) {
+        dyn_quota.store(q, Ordering::Release);
+        std::thread::yield_now();
+    }
+    for h in churn {
+        h.join().unwrap();
+    }
+    stop.store(true, Ordering::Release);
+
+    // Phase 4: Strict linearizable simultaneous cap proof under heavy 16-thread churn for BOTH
+    // chunk == 1 (`quota = 8 < 16 threads`) and chunk > 1 (`quota = 128`, 16 threads x 12-tx batches).
+    for (cap_tid, cap_limit, batch_size, rounds) in [(200u64, 8u32, 1usize, 400usize), (201u64, 128u32, 12usize, 60usize)] {
+        let in_flight = Arc::new(AtomicU32::new(0));
+        let peak_in_flight = Arc::new(AtomicU32::new(0));
+        let barrier4 = Arc::new(Barrier::new(16));
+        let mut cap_workers = Vec::new();
+        for w in 0..16usize {
+            let m = mgr.clone();
+            let inf = in_flight.clone();
+            let peak = peak_in_flight.clone();
+            let b = barrier4.clone();
+            cap_workers.push(std::thread::spawn(move || {
+                let mut tc = TenantContext::default_tenant();
+                tc.tenant_id = cap_tid;
+                tc.tenant_slug = format!("cap-{cap_tid}");
+                tc.quota.max_active_txns = cap_limit;
+                b.wait();
+                for r in 0..rounds {
+                    let mut held = Vec::with_capacity(batch_size);
+                    for i in 0..batch_size {
+                        let ro = (w + r + i) % 2 == 0;
+                        if let Ok(tx) = m.begin_ephemeral(&tc, IsolationLevel::RepeatableRead, ro) {
+                            let cur = inf.fetch_add(1, Ordering::AcqRel) + 1;
+                            peak.fetch_max(cur, Ordering::AcqRel);
+                            assert!(
+                                cur <= cap_limit,
+                                "non-default tenant {cap_tid} exceeded quota {cap_limit}: simultaneous in_flight={cur}"
+                            );
+                            held.push(tx);
+                        }
+                    }
+                    if r % 7 == 0 {
+                        std::thread::yield_now();
+                    }
+                    for tx in held {
+                        inf.fetch_sub(1, Ordering::AcqRel);
+                        m.rollback_ephemeral(tx);
+                    }
+                }
+            }));
+        }
+        for h in cap_workers {
+            h.join().unwrap();
+        }
+        assert_eq!(in_flight.load(Ordering::Acquire), 0);
+        assert!(peak_in_flight.load(Ordering::Acquire) <= cap_limit);
+        assert!(peak_in_flight.load(Ordering::Acquire) >= 1);
+    }
+
+    let vis = mgr.engine().visible_lsn();
+    assert_eq!(mgr.active_txn_count(), 0);
+    for tid in [100u64, 101, 102, 103, 200, 201] {
+        assert_eq!(mgr.active_tenant_txn_count(tid), 0);
+        assert_eq!(mgr.active_tenant_rw_txn_count(tid), 0);
+        assert_eq!(mgr.min_active_rw_snapshot_lsn_for_tenant(tid), vis);
+        mgr.remove_tenant(tid);
+    }
+    assert_eq!(mgr.min_active_snapshot_lsn(), vis);
+    assert_eq!(mgr.min_active_rw_snapshot_lsn(), vis);
+}

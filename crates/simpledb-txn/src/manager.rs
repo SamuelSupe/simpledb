@@ -10,13 +10,15 @@ use simpledb_common::{DEFAULT_TENANT_ID, DbError, DbResult, Durability, Isolatio
 use simpledb_storage::{ElrReleaseFn, StorageEngine, TenantScopedStorage, WriteOp, WriteOpStream};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, OwnedMutexGuard, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock};
 use uuid::Uuid;
 const SNAP_SHARDS: usize = 64;
+const QUOTA_SHARDS: usize = SNAP_SHARDS;
 const BYPASS_QUOTA_BIT: usize = SNAP_SHARDS;
-const DEFAULT_QUOTA_LEASE_CHUNK: u32 = 16;
+const QUOTA_LEASE_CHUNK: u32 = 16;
+const MAX_CACHED_IDLE_TENANT_SLOTS: usize = 64;
 const MAX_FENCED_TXS: usize = 16_384;
 const FENCED_TX_TTL: Duration = Duration::from_secs(3600);
 type ActiveTxEntry = (TenantId, Arc<ActiveTxnMeta>, Arc<Mutex<Transaction>>);
@@ -28,9 +30,6 @@ fn tls_snap_shard() -> usize { TLS_SNAP_SHARD.with(|&s| s) }
 fn dec_atomic(c: &AtomicU32) { let _ = c.try_update(Ordering::AcqRel, Ordering::Acquire, |v| v.checked_sub(1)); }
 #[inline]
 fn min_opt(a: Option<Lsn>, b: Option<Lsn>) -> Option<Lsn> { match (a, b) { (Some(x), Some(y)) => Some(x.min(y)), (x, y) => x.or(y) } }
-fn with_cnt<R>(m: &DashMap<TenantId, AtomicU32>, tid: TenantId, f: impl FnOnce(&AtomicU32) -> R) -> R {
-    if let Some(c) = m.get(&tid) { f(&c) } else { f(&m.entry(tid).or_insert_with(|| AtomicU32::new(0))) }
-}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TxReceiptStatus { Committed(Lsn), Expired, NotFound }
 #[derive(Default)]
@@ -48,15 +47,205 @@ impl SnapBucket {
     fn min_ts(&self) -> Option<Lsn> { let fast = (self.fast_cnt > 0).then_some(self.fast_ts); min_opt(fast, self.overflow.keys().next().copied()) }
 }
 #[derive(Default)]
-struct ShardSnaps { ro: SnapBucket, rw: SnapBucket, default_rw: SnapBucket, tenant_rw: HashMap<TenantId, SnapBucket> }
+struct ShardSnaps { ro: SnapBucket, rw: SnapBucket }
 #[repr(align(64))]
 #[derive(Default)]
 struct SnapShard {
     gate: SyncRwLock<()>,
     snaps: SyncMutex<ShardSnaps>,
-    default_tx_cnt: AtomicU32,
-    default_tx_reserve: AtomicU32,
-    default_rw_tx_cnt: AtomicU32,
+}
+#[repr(align(64))]
+#[derive(Default)]
+struct QuotaShard {
+    tx_cnt: AtomicU32,
+    tx_reserve: AtomicU32,
+    rw_tx_cnt: AtomicU32,
+    rw_snap: SyncMutex<SnapBucket>,
+}
+#[repr(align(64))]
+struct TenantQuotaSlot {
+    /// Total quota units currently leased across active non-bypass txns and parked shard reserves.
+    leased: AtomicU32,
+    /// Last observed `max_active_txns` for detecting dynamic quota shrinks and gating reserve parking.
+    quota_seen: AtomicU32,
+    /// Threads currently between borrowing a multi-unit chunk (`> 1`) from `leased` and depositing
+    /// the excess `taken - 1` into their shard's `tx_reserve`. Zero on fast path and `chunk == 1`.
+    borrowing: AtomicU32,
+    /// Second-chance clock bit for periodic idle-slot eviction.
+    recently_used: AtomicBool,
+    /// Set by `remove_tenant` when active txns prevent immediate eviction, triggering eviction on drain.
+    evict_on_drain: AtomicBool,
+    shards: [QuotaShard; QUOTA_SHARDS],
+}
+impl TenantQuotaSlot {
+    fn new() -> Self {
+        Self {
+            leased: AtomicU32::new(0),
+            quota_seen: AtomicU32::new(0),
+            borrowing: AtomicU32::new(0),
+            recently_used: AtomicBool::new(true),
+            evict_on_drain: AtomicBool::new(false),
+            shards: std::array::from_fn(|_| QuotaShard::default()),
+        }
+    }
+    #[inline]
+    fn active_count(&self, rw: bool) -> u32 {
+        self.shards
+            .iter()
+            .map(|s| (if rw { &s.rw_tx_cnt } else { &s.tx_cnt }).load(Ordering::Acquire))
+            .sum()
+    }
+    #[inline]
+    fn total_tx_count(&self) -> u32 {
+        self.active_count(false)
+    }
+    #[inline]
+    fn shard_is_empty(&self, shard: usize) -> bool {
+        self.shards[shard].tx_cnt.load(Ordering::Acquire) == 0
+    }
+    #[inline]
+    fn mod_rw_snap(&self, ts: Lsn, add: bool, shard: usize) {
+        self.shards[shard].rw_snap.lock().upd(ts, add);
+    }
+    fn reclaim_reserves(&self) -> u32 {
+        let mut reclaimed = 0u32;
+        for s in &self.shards {
+            let r = s.tx_reserve.swap(0, Ordering::AcqRel);
+            reclaimed = reclaimed.saturating_add(r);
+        }
+        if reclaimed > 0 {
+            let _ = self.leased.try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+                Some(v.saturating_sub(reclaimed))
+            });
+        }
+        reclaimed
+    }
+    fn acquire(&self, quota: u32, ro: bool, bypass: bool, shard: usize) -> bool {
+        let sh = &self.shards[shard];
+        if bypass {
+            sh.tx_cnt.fetch_add(1, Ordering::AcqRel);
+            if !ro {
+                sh.rw_tx_cnt.fetch_add(1, Ordering::AcqRel);
+            }
+            return true;
+        }
+        let seen = self.quota_seen.load(Ordering::Acquire);
+        let shrunk = quota < seen;
+        if shrunk {
+            self.quota_seen.fetch_min(quota, Ordering::AcqRel);
+            self.reclaim_reserves();
+        } else if quota > seen {
+            self.quota_seen.fetch_max(quota, Ordering::AcqRel);
+        }
+        if quota == 0 {
+            if self.leased.load(Ordering::Acquire) > 0 {
+                self.reclaim_reserves();
+            }
+            return false;
+        }
+        let local_ok = !shrunk
+            && self.leased.load(Ordering::Acquire) <= quota
+            && sh
+                .tx_reserve
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |r| r.checked_sub(1))
+                .is_ok();
+        if !local_ok {
+            let chunk = (quota / (QUOTA_SHARDS as u32)).clamp(1, QUOTA_LEASE_CHUNK);
+            let borrow = |take_chunk: u32| {
+                self.leased.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                    let avail = quota.saturating_sub(cur);
+                    (avail > 0).then(|| cur + avail.min(take_chunk))
+                })
+            };
+            let acquired = if chunk > 1 {
+                self.borrowing.fetch_add(1, Ordering::AcqRel);
+                let res = borrow(chunk);
+                if let Ok(prev) = res {
+                    let taken = quota.saturating_sub(prev).min(chunk);
+                    if taken > 1 {
+                        sh.tx_reserve.fetch_add(taken - 1, Ordering::AcqRel);
+                    }
+                    self.borrowing.fetch_sub(1, Ordering::Release);
+                    true
+                } else {
+                    self.borrowing.fetch_sub(1, Ordering::Release);
+                    false
+                }
+            } else {
+                borrow(1).is_ok()
+            };
+            if !acquired {
+                let mut got = false;
+                for attempt in 0..64u32 {
+                    self.reclaim_reserves();
+                    if borrow(1).is_ok() {
+                        got = true;
+                        break;
+                    }
+                    if self.borrowing.load(Ordering::Acquire) == 0 {
+                        if self.reclaim_reserves() > 0 && borrow(1).is_ok() {
+                            got = true;
+                        }
+                        break;
+                    }
+                    if attempt < 8 {
+                        std::hint::spin_loop();
+                    } else {
+                        std::thread::yield_now();
+                    }
+                }
+                if !got {
+                    return false;
+                }
+            }
+        }
+        sh.tx_cnt.fetch_add(1, Ordering::AcqRel);
+        if !ro {
+            sh.rw_tx_cnt.fetch_add(1, Ordering::AcqRel);
+        }
+        true
+    }
+    fn release(&self, shard: usize, ro: bool, bypass: bool) {
+        let sh = &self.shards[shard];
+        if !ro {
+            dec_atomic(&sh.rw_tx_cnt);
+        }
+        dec_atomic(&sh.tx_cnt);
+        if !bypass {
+            let can_park = !self.evict_on_drain.load(Ordering::Acquire)
+                && self.leased.load(Ordering::Acquire) <= self.quota_seen.load(Ordering::Acquire);
+            if !can_park
+                || sh
+                    .tx_reserve
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |r| {
+                        (r < QUOTA_LEASE_CHUNK).then_some(r + 1)
+                    })
+                    .is_err()
+            {
+                dec_atomic(&self.leased);
+            }
+        }
+    }
+    fn is_idle_for_eviction(&self, require_cold: bool) -> bool {
+        if require_cold && self.recently_used.load(Ordering::Acquire) {
+            return false;
+        }
+        self.total_tx_count() == 0
+    }
+}
+enum QuotaSlotHandle<'a> {
+    Borrowed(&'a TenantQuotaSlot),
+    Owned(Arc<TenantQuotaSlot>),
+}
+impl std::ops::Deref for QuotaSlotHandle<'_> {
+    type Target = TenantQuotaSlot;
+    #[inline]
+    fn deref(&self) -> &TenantQuotaSlot {
+        match self {
+            Self::Borrowed(s) => s,
+            Self::Owned(s) => s,
+        }
+    }
 }
 #[derive(Clone, Copy)]
 pub(crate) struct TxTrack(pub TenantId, pub TxId, pub Lsn, pub bool, pub bool, pub usize);
@@ -67,9 +256,12 @@ pub struct ActiveTxnInfo {
 }
 pub(crate) struct TxnManagerInner {
     cell_id: String, cfg: TxnConfig, engine: Arc<dyn StorageEngine>, lock_mgr: Arc<LockManager>,
-    active_txns: DashMap<TxId, ActiveTxEntry>, tenant_tx_counts: DashMap<TenantId, AtomicU32>,
-    tenant_rw_tx_counts: DashMap<TenantId, AtomicU32>, tenant_write_gates: DashMap<TenantId, Arc<RwLock<()>>>,
-    default_tx_leased: AtomicU32, default_quota_seen: AtomicU32, snap_gate: SyncRwLock<()>, snap_shards: [SnapShard; SNAP_SHARDS],
+    active_txns: DashMap<TxId, ActiveTxEntry>,
+    default_quota: TenantQuotaSlot,
+    tenant_quotas: DashMap<TenantId, Arc<TenantQuotaSlot>>,
+    tenant_slot_count: AtomicUsize,
+    tenant_write_gates: DashMap<TenantId, Arc<RwLock<()>>>,
+    snap_gate: SyncRwLock<()>, snap_shards: [SnapShard; SNAP_SHARDS],
     ephemeral_prefix: u64, ephemeral_seq: AtomicU64, fenced_txs: DashMap<TxId, Instant>,
 }
 macro_rules! mgr_fns {
@@ -92,78 +284,150 @@ impl TxnManagerInner {
         pub(crate) fn is_tx_fenced(tx_id: TxId) -> bool => (!self.fenced_txs.is_empty() && self.fenced_txs.contains_key(&tx_id)) || self.lock_mgr.is_tx_fenced(tx_id);
         pub(crate) fn release_res(t: TxTrack, held: &[Bytes]) => { if !held.is_empty() || self.lock_mgr.has_distributed() { self.lock_mgr.release_tx_all(t.1, held); } self.release_tracking(t); };
         pub(crate) async fn release_res_async(t: TxTrack, held: &[Bytes]) -> () => { if !held.is_empty() || self.lock_mgr.has_distributed() { self.lock_mgr.release_tx_all_async(t.1, held).await; } self.release_tracking(t); };
-        fn tenant_count(tid: TenantId, rw: bool) -> u32 => if tid == DEFAULT_TENANT_ID { self.snap_shards.iter().map(|s| (if rw { &s.default_rw_tx_cnt } else { &s.default_tx_cnt }).load(Ordering::Acquire)).sum() } else { (if rw { &self.tenant_rw_tx_counts } else { &self.tenant_tx_counts }).get(&tid).map_or(0, |c| c.load(Ordering::Acquire)) };
-        fn mod_snap(tid: TenantId, ts: Lsn, is_rw: bool, add: bool, shard: usize) => { let mut g = self.snap_shards[shard].snaps.lock(); if !is_rw { g.ro.upd(ts, add); return; } g.rw.upd(ts, add); if tid == DEFAULT_TENANT_ID { g.default_rw.upd(ts, add); } else if add { g.tenant_rw.entry(tid).or_default().upd(ts, true); } else if let Some(b) = g.tenant_rw.get_mut(&tid) { b.upd(ts, false); if b.min_ts().is_none() { g.tenant_rw.remove(&tid); } } };
-        pub(crate) fn release_tracking(t: TxTrack) => { let TxTrack(tid, tx_id, rts, inter, ro, raw_sh) = t; let (sh, bypass) = (raw_sh & (SNAP_SHARDS - 1), raw_sh & BYPASS_QUOTA_BIT != 0); if !inter || self.active_txns.remove(&tx_id).is_some() { self.mod_snap(tid, rts, !ro, false, sh); if tid == DEFAULT_TENANT_ID { let shard = &self.snap_shards[sh]; dec_atomic(&shard.default_tx_cnt); if !bypass { let can_park = self.default_tx_leased.load(Ordering::Acquire) <= self.default_quota_seen.load(Ordering::Acquire); if !can_park || shard.default_tx_reserve.try_update(Ordering::AcqRel, Ordering::Acquire, |r| (r < DEFAULT_QUOTA_LEASE_CHUNK).then_some(r + 1)).is_err() { dec_atomic(&self.default_tx_leased); } } if !ro { dec_atomic(&shard.default_rw_tx_cnt); } } else { if let Some(c) = self.tenant_tx_counts.get(&tid) { dec_atomic(&c); } if !ro && let Some(c) = self.tenant_rw_tx_counts.get(&tid) { dec_atomic(&c); } } } };
+        fn tenant_count(tid: TenantId, rw: bool) -> u32 => if tid == DEFAULT_TENANT_ID { self.default_quota.active_count(rw) } else { self.tenant_quotas.get(&tid).map_or(0, |s| s.active_count(rw)) };
+        fn mod_global_snap(ts: Lsn, is_rw: bool, add: bool, shard: usize) => { let mut g = self.snap_shards[shard].snaps.lock(); if is_rw { g.rw.upd(ts, add); } else { g.ro.upd(ts, add); } };
     }
-    fn reclaim_default_reserves(&self) {
-        let mut reclaimed = 0u32;
-        for s in &self.snap_shards {
-            let r = s.default_tx_reserve.swap(0, Ordering::AcqRel);
-            reclaimed = reclaimed.saturating_add(r);
-        }
-        if reclaimed > 0 {
-            let _ = self.default_tx_leased.try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
-                Some(v.saturating_sub(reclaimed))
-            });
-        }
-    }
-    fn inc_quota(&self, t: &TenantContext, ro: bool, bypass: bool, shard: usize) -> DbResult<()> {
-        let (tid, quota) = (t.tenant_id, t.quota.max_active_txns);
-        let over = || { DbError::RateLimited(format!("tenant '{}' active transaction limit ({quota}) exceeded", t.tenant_slug)) };
-        let inc_cap = |c: &AtomicU32, cap: u32| {
-            if bypass { c.fetch_add(1, Ordering::AcqRel); true } else {
-                c.try_update(Ordering::AcqRel, Ordering::Acquire, |v| { (v < cap).then_some(v + 1) }).is_ok()
-            }
-        };
+    #[inline]
+    fn get_tenant_slot(&self, tid: TenantId) -> Option<QuotaSlotHandle<'_>> {
         if tid == DEFAULT_TENANT_ID {
-            let sh = &self.snap_shards[shard];
-            if bypass {
-                sh.default_tx_cnt.fetch_add(1, Ordering::AcqRel);
-            } else {
-                let seen = self.default_quota_seen.load(Ordering::Acquire);
-                let shrunk = quota < seen;
-                if shrunk {
-                    self.default_quota_seen.store(quota, Ordering::Release);
-                    self.reclaim_default_reserves();
-                } else if quota > seen {
-                    self.default_quota_seen.fetch_max(quota, Ordering::AcqRel);
-                }
-                let local_ok = !shrunk
-                    && quota > 0
-                    && self.default_tx_leased.load(Ordering::Acquire) <= quota
-                    && sh
-                        .default_tx_reserve
-                        .try_update(Ordering::AcqRel, Ordering::Acquire, |r| r.checked_sub(1))
-                        .is_ok();
-                if !local_ok {
-                    let chunk = (quota / (SNAP_SHARDS as u32)).clamp(1, DEFAULT_QUOTA_LEASE_CHUNK);
-                    let borrow = |take_chunk: u32| {
-                        self.default_tx_leased.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                            let avail = quota.saturating_sub(cur);
-                            (avail > 0).then(|| cur + avail.min(take_chunk))
-                        })
-                    };
-                    let (prev, req_chunk) = match borrow(chunk) {
-                        Ok(prev) => (prev, chunk),
-                        Err(_) => {
-                            self.reclaim_default_reserves();
-                            (borrow(1).map_err(|_| over())?, 1)
-                        }
-                    };
-                    let taken = quota.saturating_sub(prev).min(req_chunk);
-                    if taken > 1 {
-                        sh.default_tx_reserve.fetch_add(taken - 1, Ordering::AcqRel);
+            Some(QuotaSlotHandle::Borrowed(&self.default_quota))
+        } else {
+            self.tenant_quotas
+                .get(&tid)
+                .map(|s| QuotaSlotHandle::Owned(Arc::clone(s.value())))
+        }
+    }
+    fn get_or_create_non_default_slot(&self, tid: TenantId) -> Arc<TenantQuotaSlot> {
+        let slot = if let Some(s) = self.tenant_quotas.get(&tid) {
+            Arc::clone(s.value())
+        } else {
+            self.tenant_quotas
+                .entry(tid)
+                .or_insert_with(|| {
+                    self.tenant_slot_count.fetch_add(1, Ordering::AcqRel);
+                    Arc::new(TenantQuotaSlot::new())
+                })
+                .clone()
+        };
+        if slot.evict_on_drain.load(Ordering::Relaxed) {
+            slot.evict_on_drain.store(false, Ordering::Release);
+        }
+        if !slot.recently_used.load(Ordering::Relaxed) {
+            slot.recently_used.store(true, Ordering::Release);
+        }
+        slot
+    }
+    #[inline]
+    fn get_or_create_tenant_slot(&self, tid: TenantId) -> QuotaSlotHandle<'_> {
+        if tid == DEFAULT_TENANT_ID {
+            QuotaSlotHandle::Borrowed(&self.default_quota)
+        } else {
+            QuotaSlotHandle::Owned(self.get_or_create_non_default_slot(tid))
+        }
+    }
+    fn try_evict_tenant_slot(&self, tid: TenantId, require_cold: bool) -> bool {
+        if tid == DEFAULT_TENANT_ID {
+            return false;
+        }
+        let removed = self.tenant_quotas.remove_if(&tid, |_, slot| {
+            if Arc::strong_count(slot) != 1 {
+                return false;
+            }
+            // Synchronize with `Arc::drop` (Release) from the last concurrent accessor so all
+            // prior shard counter decrements are visible before checking `is_idle_for_eviction`.
+            std::sync::atomic::fence(Ordering::Acquire);
+            slot.is_idle_for_eviction(require_cold)
+        });
+        if removed.is_some() {
+            self.tenant_slot_count.fetch_sub(1, Ordering::AcqRel);
+            true
+        } else {
+            false
+        }
+    }
+    fn reap_idle_tenant_slots(&self) {
+        let mut evict_candidates = Vec::new();
+        for entry in self.tenant_quotas.iter() {
+            let slot = entry.value();
+            if Arc::strong_count(slot) == 1 {
+                std::sync::atomic::fence(Ordering::Acquire);
+                if slot.total_tx_count() == 0 {
+                    let marked_evict = slot.evict_on_drain.load(Ordering::Acquire);
+                    if marked_evict || !slot.recently_used.swap(false, Ordering::AcqRel) {
+                        evict_candidates.push((*entry.key(), !marked_evict));
+                    } else {
+                        // First idle tick: reclaim parked reserves while giving one grace tick.
+                        slot.reclaim_reserves();
                     }
                 }
-                sh.default_tx_cnt.fetch_add(1, Ordering::AcqRel);
             }
-            if !ro { sh.default_rw_tx_cnt.fetch_add(1, Ordering::AcqRel); }
-        } else {
-            if !with_cnt(&self.tenant_tx_counts, tid, |c| inc_cap(c, quota)) { return Err(over()); }
-            if !ro { with_cnt(&self.tenant_rw_tx_counts, tid, |c| { c.fetch_add(1, Ordering::AcqRel) }); }
         }
-        Ok(())
+        for (tid, require_cold) in evict_candidates {
+            self.try_evict_tenant_slot(tid, require_cold);
+        }
+    }
+    pub(crate) fn release_tracking(&self, t: TxTrack) {
+        let TxTrack(tid, tx_id, rts, inter, ro, raw_sh) = t;
+        let (sh, bypass) = (raw_sh & (SNAP_SHARDS - 1), raw_sh & BYPASS_QUOTA_BIT != 0);
+        if !inter || self.active_txns.remove(&tx_id).is_some() {
+            self.mod_global_snap(rts, !ro, false, sh);
+            let should_evict = if let Some(slot) = self.get_tenant_slot(tid) {
+                if !ro {
+                    slot.mod_rw_snap(rts, false, sh);
+                }
+                slot.release(sh, ro, bypass);
+                tid != DEFAULT_TENANT_ID
+                    && (slot.evict_on_drain.load(Ordering::Acquire)
+                        || self.tenant_slot_count.load(Ordering::Relaxed)
+                            > MAX_CACHED_IDLE_TENANT_SLOTS)
+                    && slot.shard_is_empty(sh)
+            } else {
+                false
+            };
+            if should_evict {
+                self.try_evict_tenant_slot(tid, false);
+            }
+        }
+    }
+    fn acquire_quota(
+        &self,
+        t: &TenantContext,
+        ro: bool,
+        bypass: bool,
+        shard: usize,
+    ) -> DbResult<QuotaSlotHandle<'_>> {
+        let (tid, quota) = (t.tenant_id, t.quota.max_active_txns);
+        let over = || {
+            DbError::RateLimited(format!(
+                "tenant '{}' active transaction limit ({quota}) exceeded",
+                t.tenant_slug
+            ))
+        };
+        if !bypass && quota == 0 {
+            let existed = if let Some(slot) = self.get_tenant_slot(tid) {
+                let _ = slot.acquire(0, ro, false, shard);
+                true
+            } else {
+                false
+            };
+            if existed && tid != DEFAULT_TENANT_ID {
+                self.try_evict_tenant_slot(tid, false);
+            }
+            return Err(over());
+        }
+        let slot = self.get_or_create_tenant_slot(tid);
+        if !slot.acquire(quota, ro, bypass, shard) {
+            let should_evict = tid != DEFAULT_TENANT_ID
+                && (slot.evict_on_drain.load(Ordering::Acquire)
+                    || self.tenant_slot_count.load(Ordering::Relaxed)
+                        > MAX_CACHED_IDLE_TENANT_SLOTS);
+            drop(slot);
+            if should_evict {
+                self.try_evict_tenant_slot(tid, false);
+            }
+            return Err(over());
+        }
+        Ok(slot)
     }
     async fn prepare_commit(
         self: &Arc<Self>, tx: &mut Transaction, interactive: bool, commit: Option<(Durability, Option<(String, Bytes)>)>,
@@ -297,8 +561,11 @@ impl TxnManager {
         };
         let inner = Arc::new(TxnManagerInner {
             cell_id: cell_id.into(), cfg: cfg.clone(), engine: engine.clone(), lock_mgr,
-            active_txns: DashMap::new(), tenant_tx_counts: DashMap::new(), tenant_rw_tx_counts: DashMap::new(), tenant_write_gates: DashMap::new(),
-            default_tx_leased: AtomicU32::new(0), default_quota_seen: AtomicU32::new(0),
+            active_txns: DashMap::new(),
+            default_quota: TenantQuotaSlot::new(),
+            tenant_quotas: DashMap::new(),
+            tenant_slot_count: AtomicUsize::new(0),
+            tenant_write_gates: DashMap::new(),
             snap_gate: SyncRwLock::new(()), snap_shards: std::array::from_fn(|_| SnapShard::default()),
             ephemeral_prefix: Uuid::new_v4().as_u64_pair().0, ephemeral_seq: AtomicU64::new(1),
             fenced_txs: DashMap::new(),
@@ -386,8 +653,17 @@ impl TxnManager {
             let (ro, bypass, eph) = flags;
             if !ro && (self.inner.engine.is_read_only() || t.is_read_only()) { return Err(DbError::ReadOnly); }
             let (sh, tid) = (tls_snap_shard(), t.tenant_id);
-            self.inner.inc_quota(t, ro, bypass, sh)?;
-            let rts = { let _sg = self.inner.snap_shards[sh].gate.read(); let ts = self.inner.engine.visible_lsn(); self.inner.mod_snap(tid, ts, !ro, true, sh); ts };
+            let slot = self.inner.acquire_quota(t, ro, bypass, sh)?;
+            let rts = {
+                let _sg = self.inner.snap_shards[sh].gate.read();
+                let ts = self.inner.engine.visible_lsn();
+                self.inner.mod_global_snap(ts, !ro, true, sh);
+                if !ro {
+                    slot.mod_rw_snap(ts, true, sh);
+                }
+                ts
+            };
+            drop(slot);
             let mut tx = Transaction::new_internal(
                 id, tid, t.principal.clone(), rts, iso, ro,
                 Duration::from_millis(self.inner.cfg.lock_wait_timeout_ms),
@@ -413,12 +689,36 @@ impl TxnManager {
         pub async fn freeze_tenant_writes(tid: TenantId) -> OwnedRwLockWriteGuard<()> => self.wgate(tid).write_owned().await;
         pub fn min_active_snapshot_lsn() -> Lsn => self.min_over_shards(true, |s| min_opt(s.ro.min_ts(), s.rw.min_ts()));
         pub fn min_active_rw_snapshot_lsn() -> Lsn => self.min_over_shards(false, |s| s.rw.min_ts());
-        pub fn min_active_rw_snapshot_lsn_for_tenant(tid: TenantId) -> Lsn => self.min_over_shards(false, |s| if tid == DEFAULT_TENANT_ID { s.default_rw.min_ts() } else { s.tenant_rw.get(&tid).and_then(SnapBucket::min_ts) });
+        pub fn min_active_rw_snapshot_lsn_for_tenant(tid: TenantId) -> Lsn => {
+            let vis = self.inner.engine.visible_lsn();
+            let Some(slot) = self.inner.get_tenant_slot(tid) else {
+                return vis;
+            };
+            let mut min_ts = vis;
+            for (snap_sh, quota_sh) in self.inner.snap_shards.iter().zip(slot.shards.iter()) {
+                let _g = snap_sh.gate.write();
+                if let Some(ts) = quota_sh.rw_snap.lock().min_ts() {
+                    min_ts = min_ts.min(ts);
+                }
+            }
+            min_ts
+        };
         pub fn pin_read_snapshot() -> ReadSnapshotGuard<'_> => self.pin_ro_with(|e| Some(e.visible_lsn())).unwrap();
         pub fn pin_read_snapshot_owned() -> OwnedReadSnapshotGuard => { let shard = tls_snap_shard(); let s = &self.inner.snap_shards[shard]; let _sg = s.gate.read(); let read_ts = self.inner.engine.visible_lsn(); s.snaps.lock().ro.upd(read_ts, true); OwnedReadSnapshotGuard { inner: self.inner.clone(), read_ts, shard } };
         pub fn pin_readable_snapshot(min_lsn: Option<Lsn>) -> Option<ReadSnapshotGuard<'_>> => self.pin_ro_with(|e| e.readable_lsn().filter(|&ts| min_lsn.is_none_or(|m| ts >= m)));
         // BUG-59b: only evict idle/unpinned tenant entries so freeze_tenant_writes & RW snapshots stay intact.
-        pub fn remove_tenant(tid: TenantId) => { for m in [&self.inner.tenant_tx_counts, &self.inner.tenant_rw_tx_counts] { m.remove_if(&tid, |_, c| c.load(Ordering::Acquire) == 0); } if tid != DEFAULT_TENANT_ID { for sh in &self.inner.snap_shards { let mut g = sh.snaps.lock(); if g.tenant_rw.get(&tid).is_some_and(|b| b.min_ts().is_none()) { g.tenant_rw.remove(&tid); } } } self.inner.tenant_write_gates.remove_if(&tid, |_, g| Arc::strong_count(g) == 1 && g.try_write().is_ok()); };
+        pub fn remove_tenant(tid: TenantId) => {
+            if tid == DEFAULT_TENANT_ID {
+                self.inner.default_quota.reclaim_reserves();
+            } else {
+                if let Some(slot) = self.inner.tenant_quotas.get(&tid) {
+                    slot.evict_on_drain.store(true, Ordering::Release);
+                    slot.reclaim_reserves();
+                }
+                self.inner.try_evict_tenant_slot(tid, false);
+            }
+            self.inner.tenant_write_gates.remove_if(&tid, |_, g| Arc::strong_count(g) == 1 && g.try_write().is_ok());
+        };
         pub fn begin_ephemeral(t: &TenantContext, iso: IsolationLevel, ro: bool) -> DbResult<Transaction> => self.begin_ephemeral_with_lock_timeout(t, iso, ro, None);
         pub fn begin_ephemeral_with_lock_timeout(t: &TenantContext, iso: IsolationLevel, ro: bool, lock_wait_timeout_ms: Option<u64>) -> DbResult<Transaction> => self.init_tx(t, self.next_eph_id(), iso, (ro, false, true), lock_wait_timeout_ms);
         pub fn begin_ephemeral_internal(t: &TenantContext, iso: IsolationLevel, ro: bool) -> DbResult<Transaction> => self.begin_ephemeral_internal_with_lock_timeout(t, iso, ro, None);
@@ -546,6 +846,7 @@ impl TxnManager {
                 (!tx.terminated && due).then(|| { tx.mark_terminated(); tx.write_buffer.clear(); tx.session_changes = Default::default(); (tx.track(true), tx.drain_held_locks()) })
             }); if let Some((t, held)) = exp { self.inner.release_res_async(t, &held).await; }
         }
+        self.inner.reap_idle_tenant_slots();
     }
 }
 
@@ -633,3 +934,273 @@ impl<'a> EphemeralTxGuard<'a> {
 impl std::ops::Deref for EphemeralTxGuard<'_> { type Target = Transaction; fn deref(&self) -> &Transaction { self.tx.as_ref().unwrap() } }
 impl std::ops::DerefMut for EphemeralTxGuard<'_> { fn deref_mut(&mut self) -> &mut Transaction { self.tx.as_mut().unwrap() } }
 impl Drop for EphemeralTxGuard<'_> { fn drop(&mut self) { if let Some(tx) = self.tx.take() { self.mgr.rollback_ephemeral(tx); } } }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use simpledb_common::config::{ObjectStoreConfig, StorageConfig};
+    use simpledb_storage::PrimaryStorage;
+
+    async fn make_mem_mgr() -> Arc<TxnManager> {
+        let scfg = StorageConfig {
+            object_store: ObjectStoreConfig::Memory,
+            group_commit_interval_ms: 1,
+            ..Default::default()
+        };
+        let storage = PrimaryStorage::open(scfg).await.unwrap();
+        TxnManager::new("test-cell", TxnConfig::default(), storage)
+    }
+
+    fn tenant_with_quota(tid: TenantId, max_active_txns: u32) -> TenantContext {
+        let mut t = TenantContext::default_tenant();
+        t.tenant_id = tid;
+        t.tenant_slug = format!("tenant-{tid}");
+        t.quota.max_active_txns = max_active_txns;
+        t
+    }
+
+    #[test]
+    fn quota_shard_and_slot_cache_line_alignment() {
+        assert_eq!(std::mem::align_of::<QuotaShard>(), 64);
+        assert_eq!(std::mem::size_of::<QuotaShard>(), 64);
+        assert_eq!(std::mem::align_of::<TenantQuotaSlot>(), 64);
+        assert_eq!(std::mem::align_of::<SnapShard>(), 64);
+    }
+
+    #[tokio::test]
+    async fn non_default_tenant_uses_sharded_reserves_and_reclaims_without_leak() {
+        let mgr = make_mem_mgr().await;
+        let tid: TenantId = 42;
+        let mut tc = tenant_with_quota(tid, 256);
+
+        // Spawn 8 OS threads so distinct TLS shards lease chunks and park reserves on multiple shards.
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let m = mgr.clone();
+            let t = tc.clone();
+            handles.push(std::thread::spawn(move || {
+                let mut toks = Vec::new();
+                for _ in 0..8 {
+                    let (tok, _) = m.begin(&t, IsolationLevel::RepeatableRead, false).unwrap();
+                    toks.push(tok.tx_id);
+                }
+                toks
+            }));
+        }
+        let mut all = Vec::new();
+        for h in handles {
+            all.extend(h.join().unwrap());
+        }
+        assert_eq!(all.len(), 64);
+        assert_eq!(mgr.active_tenant_txn_count(tid), 64);
+        assert_eq!(mgr.active_tenant_rw_txn_count(tid), 64);
+
+        {
+            let slot = mgr.inner.tenant_quotas.get(&tid).expect("slot must exist");
+            let non_empty_shards = slot
+                .shards
+                .iter()
+                .filter(|s| s.tx_cnt.load(Ordering::Acquire) > 0)
+                .count();
+            assert!(
+                non_empty_shards >= 2,
+                "expected active txns distributed across multiple shards, got {non_empty_shards}"
+            );
+            let total_reserves: u32 = slot
+                .shards
+                .iter()
+                .map(|s| s.tx_reserve.load(Ordering::Acquire))
+                .sum();
+            let leased = slot.leased.load(Ordering::Acquire);
+            assert_eq!(
+                leased,
+                64 + total_reserves,
+                "leased ({leased}) must equal active (64) + parked reserves ({total_reserves})"
+            );
+            assert!(leased <= 256);
+        }
+
+        // Roll back half so shards park reserves, then shrink quota to 8 and verify reserves reclaim.
+        for id in all.drain(..32) {
+            mgr.rollback(tid, id).await.unwrap();
+        }
+        tc.quota.max_active_txns = 8;
+        assert!(matches!(
+            mgr.begin(&tc, IsolationLevel::RepeatableRead, false),
+            Err(DbError::RateLimited(_))
+        ));
+        {
+            let slot = mgr.inner.tenant_quotas.get(&tid).unwrap();
+            let total_reserves: u32 = slot
+                .shards
+                .iter()
+                .map(|s| s.tx_reserve.load(Ordering::Acquire))
+                .sum();
+            assert_eq!(total_reserves, 0, "dynamic shrink must reclaim all parked reserves");
+            assert_eq!(slot.leased.load(Ordering::Acquire), 32);
+            assert_eq!(slot.quota_seen.load(Ordering::Acquire), 8);
+        }
+
+        // Roll back remaining 32 -> 25..32 decrement leased without parking; below 8 may park.
+        for id in all.drain(..) {
+            mgr.rollback(tid, id).await.unwrap();
+        }
+        assert_eq!(mgr.active_tenant_txn_count(tid), 0);
+        assert_eq!(mgr.active_tenant_rw_txn_count(tid), 0);
+
+        // Shrink to 0 -> must reject, reclaim all reserves, and leave leased == 0 (or evict slot).
+        tc.quota.max_active_txns = 0;
+        assert!(matches!(
+            mgr.begin(&tc, IsolationLevel::RepeatableRead, false),
+            Err(DbError::RateLimited(_))
+        ));
+        assert!(
+            !mgr.inner.tenant_quotas.contains_key(&tid),
+            "idle non-default slot shrunk to quota=0 should be evicted cleanly"
+        );
+        assert_eq!(mgr.inner.tenant_slot_count.load(Ordering::Acquire), 0);
+
+        // Grow back to 32 -> full 32 admitted cleanly without any reserve leak.
+        tc.quota.max_active_txns = 32;
+        for _ in 0..32 {
+            let (tok, _) = mgr.begin(&tc, IsolationLevel::RepeatableRead, true).unwrap();
+            all.push(tok.tx_id);
+        }
+        assert!(matches!(
+            mgr.begin(&tc, IsolationLevel::RepeatableRead, true),
+            Err(DbError::RateLimited(_))
+        ));
+        assert_eq!(mgr.active_tenant_txn_count(tid), 32);
+        assert_eq!(mgr.active_tenant_rw_txn_count(tid), 0);
+        for id in all {
+            mgr.rollback(tid, id).await.unwrap();
+        }
+        {
+            let slot = mgr.inner.tenant_quotas.get(&tid).unwrap();
+            slot.reclaim_reserves();
+            assert_eq!(slot.leased.load(Ordering::Acquire), 0);
+            assert_eq!(slot.borrowing.load(Ordering::Acquire), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn idle_and_deleted_non_default_tenant_slots_reclaim_without_unbounded_leak() {
+        let mgr = make_mem_mgr().await;
+
+        // 1. quota == 0 flood across 500 nonexistent non-default tenants allocates 0 slots.
+        for tid in 10_000..10_500u64 {
+            let tc = tenant_with_quota(tid, 0);
+            assert!(matches!(
+                mgr.begin(&tc, IsolationLevel::RepeatableRead, true),
+                Err(DbError::RateLimited(_))
+            ));
+        }
+        assert_eq!(mgr.inner.tenant_quotas.len(), 0);
+        assert_eq!(mgr.inner.tenant_slot_count.load(Ordering::Acquire), 0);
+
+        // 2. Running 300 distinct non-default tenants sequentially stays bounded by cache cap.
+        for tid in 2_000..2_300u64 {
+            let tc = tenant_with_quota(tid, 16);
+            let tx = mgr
+                .begin_ephemeral(&tc, IsolationLevel::RepeatableRead, true)
+                .unwrap();
+            mgr.rollback_ephemeral(tx);
+        }
+        assert!(
+            mgr.inner.tenant_quotas.len() <= MAX_CACHED_IDLE_TENANT_SLOTS,
+            "idle tenant slots leaked: {} > {}",
+            mgr.inner.tenant_quotas.len(),
+            MAX_CACHED_IDLE_TENANT_SLOTS
+        );
+        assert_eq!(
+            mgr.inner.tenant_slot_count.load(Ordering::Acquire),
+            mgr.inner.tenant_quotas.len()
+        );
+
+        // 3. Two-tick periodic GC reclaims parked reserves on tick 1 and evicts all idle slots on tick 2.
+        mgr.inner.reap_idle_tenant_slots();
+        for entry in mgr.inner.tenant_quotas.iter() {
+            assert_eq!(
+                entry.value().leased.load(Ordering::Acquire),
+                0,
+                "tick 1 must reclaim parked reserves of idle slot"
+            );
+        }
+        mgr.inner.reap_idle_tenant_slots();
+        assert_eq!(mgr.inner.tenant_quotas.len(), 0);
+        assert_eq!(mgr.inner.tenant_slot_count.load(Ordering::Acquire), 0);
+
+        // 4. remove_tenant while idle evicts immediately; remove_tenant while active preserves
+        //    active tx + RW snapshot watermark and evicts immediately upon drain!
+        let tid_idle: TenantId = 501;
+        let tc_idle = tenant_with_quota(tid_idle, 16);
+        let tx_idle = mgr
+            .begin_ephemeral(&tc_idle, IsolationLevel::RepeatableRead, false)
+            .unwrap();
+        mgr.rollback_ephemeral(tx_idle);
+        assert!(mgr.inner.tenant_quotas.contains_key(&tid_idle));
+        mgr.remove_tenant(tid_idle);
+        assert!(!mgr.inner.tenant_quotas.contains_key(&tid_idle));
+
+        let tid_live: TenantId = 502;
+        let tc_live = tenant_with_quota(tid_live, 16);
+        let (tok, rts) = mgr.begin(&tc_live, IsolationLevel::RepeatableRead, false).unwrap();
+        mgr.remove_tenant(tid_live);
+        assert!(mgr.inner.tenant_quotas.contains_key(&tid_live));
+        assert_eq!(mgr.active_tenant_txn_count(tid_live), 1);
+        assert_eq!(mgr.active_tenant_rw_txn_count(tid_live), 1);
+        assert_eq!(mgr.min_active_rw_snapshot_lsn_for_tenant(tid_live), rts);
+        mgr.rollback(tid_live, tok.tx_id).await.unwrap();
+        assert!(
+            !mgr.inner.tenant_quotas.contains_key(&tid_live),
+            "evict_on_drain must evict deleted tenant slot as soon as last active tx finishes"
+        );
+        assert_eq!(mgr.inner.tenant_slot_count.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    async fn bypass_and_quota_zero_and_exact_accounting_for_default_and_non_default() {
+        let mgr = make_mem_mgr().await;
+        for tid in [DEFAULT_TENANT_ID, 77] {
+            let mut tc = tenant_with_quota(tid, 2);
+            let (t1, _) = mgr.begin(&tc, IsolationLevel::RepeatableRead, false).unwrap();
+            let (t2, _) = mgr.begin(&tc, IsolationLevel::RepeatableRead, true).unwrap();
+            assert!(matches!(
+                mgr.begin(&tc, IsolationLevel::RepeatableRead, true),
+                Err(DbError::RateLimited(_))
+            ));
+            assert_eq!(mgr.active_tenant_txn_count(tid), 2);
+            assert_eq!(mgr.active_tenant_rw_txn_count(tid), 1);
+
+            // Internal bypass tx succeeds even at cap and tracks both active & rw counts accurately.
+            let bypass_rw = mgr
+                .begin_ephemeral_internal(&tc, IsolationLevel::RepeatableRead, false)
+                .unwrap();
+            assert_eq!(mgr.active_tenant_txn_count(tid), 3);
+            assert_eq!(mgr.active_tenant_rw_txn_count(tid), 2);
+            mgr.rollback_ephemeral(bypass_rw);
+            assert_eq!(mgr.active_tenant_txn_count(tid), 2);
+            assert_eq!(mgr.active_tenant_rw_txn_count(tid), 1);
+
+            mgr.rollback(tid, t1.tx_id).await.unwrap();
+            mgr.rollback(tid, t2.tx_id).await.unwrap();
+            assert_eq!(mgr.active_tenant_txn_count(tid), 0);
+            assert_eq!(mgr.active_tenant_rw_txn_count(tid), 0);
+
+            // Bypass also works when quota == 0 while normal tx is rejected.
+            tc.quota.max_active_txns = 0;
+            assert!(matches!(
+                mgr.begin(&tc, IsolationLevel::RepeatableRead, false),
+                Err(DbError::RateLimited(_))
+            ));
+            let bypass_ro = mgr
+                .begin_ephemeral_internal(&tc, IsolationLevel::RepeatableRead, true)
+                .unwrap();
+            assert_eq!(mgr.active_tenant_txn_count(tid), 1);
+            assert_eq!(mgr.active_tenant_rw_txn_count(tid), 0);
+            mgr.rollback_ephemeral(bypass_ro);
+            assert_eq!(mgr.active_tenant_txn_count(tid), 0);
+            assert_eq!(mgr.active_tenant_rw_txn_count(tid), 0);
+        }
+    }
+}

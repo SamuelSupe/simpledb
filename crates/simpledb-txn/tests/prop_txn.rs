@@ -159,4 +159,69 @@ proptest! {
             assert_eq!(mgr.active_txn_count(), 0);
         });
     }
+    // Unified per-tenant sharded quota leasing: arbitrary default & non-default tenants enforce
+    // exact caps across concurrent threads, dynamic shrink/growth, and exact RO/RW counts.
+    #[test]
+    fn prop_per_tenant_sharded_quota_cap_shrink_growth_and_counts(
+        tid in prop_oneof![Just(1u64), 2u64..=1000u64],
+        q1 in 0u32..=12,
+        q2 in 0u32..=12,
+        rw_flags in prop::collection::vec(any::<bool>(), 4..24),
+    ) {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap();
+        rt.block_on(async move {
+            let cfg = StorageConfig { object_store: ObjectStoreConfig::Memory, group_commit_interval_ms: 1, ..StorageConfig::default() };
+            let storage = PrimaryStorage::open(cfg).await.unwrap();
+            let mgr = TxnManager::new("prop-quota", TxnConfig::default(), storage);
+            let mut tc = TenantContext::default_tenant();
+            tc.tenant_id = tid;
+            tc.tenant_slug = format!("pt-{tid}");
+            tc.quota.max_active_txns = q1;
+
+            let mut handles = Vec::new();
+            for &is_rw in &rw_flags {
+                let (m, t) = (mgr.clone(), tc.clone());
+                handles.push(tokio::spawn(async move {
+                    m.begin(&t, IsolationLevel::RepeatableRead, !is_rw).map(|(tok, _)| (tok.tx_id, is_rw))
+                }));
+            }
+            let mut active = Vec::new();
+            for h in handles {
+                if let Ok(item) = h.await.unwrap() {
+                    active.push(item);
+                }
+            }
+            let exp_admitted = rw_flags.len().min(q1 as usize);
+            prop_assert!(active.len() <= q1 as usize);
+            prop_assert_eq!(active.len(), exp_admitted);
+            let rw_active = active.iter().filter(|(_, rw)| *rw).count() as u32;
+            prop_assert_eq!(mgr.active_tenant_txn_count(tid), active.len() as u32);
+            prop_assert_eq!(mgr.active_tenant_rw_txn_count(tid), rw_active);
+
+            // Transition dynamically to q2 (shrink, grow, or equal) and verify strict cap.
+            tc.quota.max_active_txns = q2;
+            let mut more = Vec::new();
+            for i in 0..(q2 as usize + 4) {
+                let ro = i % 2 == 0;
+                if let Ok((tok, _)) = mgr.begin(&tc, IsolationLevel::RepeatableRead, ro) {
+                    more.push((tok.tx_id, !ro));
+                }
+            }
+            let expected_more = (q2 as usize).saturating_sub(active.len());
+            prop_assert_eq!(more.len(), expected_more);
+            active.extend(more);
+            let total_rw = active.iter().filter(|(_, rw)| *rw).count() as u32;
+            prop_assert_eq!(mgr.active_tenant_txn_count(tid), active.len() as u32);
+            prop_assert_eq!(mgr.active_tenant_rw_txn_count(tid), total_rw);
+
+            for (id, _) in active {
+                mgr.rollback(tid, id).await.unwrap();
+            }
+            prop_assert_eq!(mgr.active_txn_count(), 0);
+            prop_assert_eq!(mgr.active_tenant_txn_count(tid), 0);
+            prop_assert_eq!(mgr.active_tenant_rw_txn_count(tid), 0);
+            mgr.remove_tenant(tid);
+            Ok(())
+        })?;
+    }
 }
