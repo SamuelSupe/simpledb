@@ -596,16 +596,20 @@ impl Cluster {
                     let leader_node_id = self.net.node(META, peer.leader_id()).unwrap_or(0);
                     return SecurityRpcResponse::Redirect { leader_node_id };
                 }
+                // SEC-2 linearization (Dekker ordering): record the peer's lease BEFORE reading
+                // `self.meta.lease_snapshot()` so any concurrent `Expose` + `broadcast_invalidate`
+                // either observes this new lease grant (and waits for ACK/expiry) OR commits its
+                // newer `security_epoch` before our `lease_snapshot()` read observes it.
+                let ttl = self.meta_lease_ttl();
+                if from_node != self.net.local() && from_node != 0 {
+                    self.record_peer_meta_lease(from_node, Instant::now() + ttl);
+                }
                 let snap = match self.meta.lease_snapshot() {
                     Ok(s) => s,
                     Err(e) => return SecurityRpcResponse::Error(e.to_string()),
                 };
                 if snap.retiring {
                     return SecurityRpcResponse::Error("cluster retiring".into());
-                }
-                let ttl = self.meta_lease_ttl();
-                if from_node != self.net.local() && from_node != 0 {
-                    self.record_peer_meta_lease(from_node, Instant::now() + ttl);
                 }
                 SecurityRpcResponse::Lease {
                     identity: self.spec.identity,

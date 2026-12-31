@@ -42,7 +42,10 @@ type InvalidationHook = Arc<dyn Fn() + Send + Sync>;
 pub(super) struct MetaLeaseController {
     state: parking_lot::RwLock<MetaLeaseState>,
     ttl_ms: AtomicU64,
-    peer_leases: Mutex<HashMap<u64, Instant>>,
+    /// Per-peer `(expires_at, grant_seq)` where `grant_seq` increments monotonically on every
+    /// `record_peer_lease` so a prior invalidation's expiry mark never clobbers a newer grant.
+    peer_leases: Mutex<HashMap<u64, (Instant, u64)>>,
+    peer_lease_seq: AtomicU64,
     leader_term: Mutex<Option<(u64, Instant)>>,
     last_broadcast_epoch: AtomicU64,
     hooks: parking_lot::RwLock<Vec<InvalidationHook>>,
@@ -61,11 +64,45 @@ impl MetaLeaseController {
             state: parking_lot::RwLock::new(MetaLeaseState::default()),
             ttl_ms: AtomicU64::new(ttl_ms),
             peer_leases: Mutex::new(HashMap::new()),
+            peer_lease_seq: AtomicU64::new(0),
             leader_term: Mutex::new(None),
             last_broadcast_epoch: AtomicU64::new(0),
             hooks: parking_lot::RwLock::new(Vec::new()),
             notify: tokio::sync::Notify::new(),
             renew_mu: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    pub(super) fn record_peer_lease(&self, peer_node_id: u64, expires_at: Instant) -> u64 {
+        let mut pl = self.peer_leases.lock();
+        let seq = self.peer_lease_seq.fetch_add(1, AcqRel) + 1;
+        let entry = pl.entry(peer_node_id).or_insert((expires_at, seq));
+        if expires_at > entry.0 {
+            entry.0 = expires_at;
+        }
+        entry.1 = seq;
+        seq
+    }
+
+    pub(super) fn mark_peer_lease_expired_if_unchanged(
+        &self,
+        peer_node_id: u64,
+        expected_seq: Option<u64>,
+    ) -> bool {
+        let past = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .unwrap_or_else(Instant::now);
+        let mut pl = self.peer_leases.lock();
+        match (pl.get(&peer_node_id).copied(), expected_seq) {
+            (Some((_, cur_seq)), Some(exp_seq)) if cur_seq == exp_seq => {
+                pl.insert(peer_node_id, (past, cur_seq));
+                true
+            }
+            (None, None) => {
+                pl.insert(peer_node_id, (past, 0));
+                true
+            }
+            _ => false,
         }
     }
 }
@@ -1038,19 +1075,17 @@ impl Cluster {
         }
     }
 
-    pub(super) fn record_peer_meta_lease(&self, peer_node_id: u64, expires_at: Instant) {
-        let mut pl = self.meta_lease.peer_leases.lock();
-        let entry = pl.entry(peer_node_id).or_insert(expires_at);
-        if expires_at > *entry {
-            *entry = expires_at;
-        }
+    pub(super) fn record_peer_meta_lease(&self, peer_node_id: u64, expires_at: Instant) -> u64 {
+        self.meta_lease.record_peer_lease(peer_node_id, expires_at)
     }
 
-    fn mark_peer_lease_expired(&self, peer_node_id: u64) {
-        let past = Instant::now()
-            .checked_sub(Duration::from_secs(1))
-            .unwrap_or_else(Instant::now);
-        self.meta_lease.peer_leases.lock().insert(peer_node_id, past);
+    fn mark_peer_lease_expired_if_unchanged(
+        &self,
+        peer_node_id: u64,
+        expected_seq: Option<u64>,
+    ) -> bool {
+        self.meta_lease
+            .mark_peer_lease_expired_if_unchanged(peer_node_id, expected_seq)
     }
 
     pub(super) fn meta_leader_serving_since(&self) -> Instant {
@@ -1356,9 +1391,9 @@ impl Cluster {
                 target_peers.insert(n.id);
             }
         }
-        let peer_leases_snap: HashMap<u64, Instant> = {
+        let peer_leases_snap: HashMap<u64, (Instant, u64)> = {
             let pl = self.meta_lease.peer_leases.lock();
-            for (&id, &exp) in pl.iter() {
+            for (&id, &(exp, _)) in pl.iter() {
                 if exp > now {
                     target_peers.insert(id);
                 }
@@ -1377,7 +1412,9 @@ impl Cluster {
 
         let futs = target_peers.into_iter().map(|peer_id| {
             let req = req.clone();
-            let known_exp = peer_leases_snap.get(&peer_id).copied();
+            let known = peer_leases_snap.get(&peer_id).copied();
+            let known_exp = known.map(|(exp, _)| exp);
+            let known_seq = known.map(|(_, seq)| seq);
             async move {
                 let start = Instant::now();
                 let lease_expiry = match known_exp {
@@ -1395,7 +1432,7 @@ impl Cluster {
                     };
                     match self.send_security_rpc(peer_id, &req, rpc_timeout).await {
                         Ok(super::rpc::SecurityRpcResponse::Ack { .. }) => {
-                            self.mark_peer_lease_expired(peer_id);
+                            self.mark_peer_lease_expired_if_unchanged(peer_id, known_seq);
                             break;
                         }
                         Err(super::rpc::SecurityRpcErr::NotFound404) => {
@@ -1431,7 +1468,7 @@ impl Cluster {
                             catalog_version,
                             "peer unreachable during security invalidation; waited until peer lease expiry"
                         );
-                        self.mark_peer_lease_expired(peer_id);
+                        self.mark_peer_lease_expired_if_unchanged(peer_id, known_seq);
                         break;
                     }
                     let sleep_for = Duration::from_millis(60)
@@ -1540,6 +1577,50 @@ mod meta_lease_tests {
         assert_eq!(st.required_security_epoch, 3);
         assert_eq!(st.required_catalog_version, 6);
         assert_eq!(hook_hits.load(Relaxed), 1);
+    }
+
+    #[test]
+    fn peer_lease_expiry_mark_never_clobbers_concurrent_newer_grant() {
+        let ctrl = MetaLeaseController::new();
+        let now = Instant::now();
+
+        // Case 1: Peer 4 had lease grant `seq1`; before Broadcast #1 marks it expired,
+        // Peer 4 renews and gets a newer grant `seq2`. Broadcast #1's stale expiry mark MUST NOT clobber `seq2`!
+        let exp1 = now + Duration::from_secs(2);
+        let seq1 = ctrl.record_peer_lease(4, exp1);
+        let exp2 = now + Duration::from_secs(4);
+        let seq2 = ctrl.record_peer_lease(4, exp2);
+        assert!(seq2 > seq1);
+
+        assert!(
+            !ctrl.mark_peer_lease_expired_if_unchanged(4, Some(seq1)),
+            "stale invalidation ACK must not clobber newer lease grant"
+        );
+        let (cur_exp, cur_seq) = *ctrl.peer_leases.lock().get(&4).unwrap();
+        assert_eq!(cur_exp, exp2);
+        assert_eq!(cur_seq, seq2);
+
+        // Matching `seq2` DOES mark it expired cleanly.
+        assert!(ctrl.mark_peer_lease_expired_if_unchanged(4, Some(seq2)));
+        let (expired_at, expired_seq) = *ctrl.peer_leases.lock().get(&4).unwrap();
+        assert!(expired_at <= Instant::now());
+        assert_eq!(expired_seq, seq2);
+
+        // Case 2: Peer 5 had `None` at broadcast start, then concurrently acquired a lease `seq3`.
+        // The broadcast's `expected_seq = None` expiry mark MUST NOT clobber `seq3`!
+        let exp3 = now + Duration::from_secs(3);
+        let seq3 = ctrl.record_peer_lease(5, exp3);
+        assert!(
+            !ctrl.mark_peer_lease_expired_if_unchanged(5, None),
+            "expected_seq=None must not clobber a concurrent lease grant"
+        );
+        assert_eq!(*ctrl.peer_leases.lock().get(&5).unwrap(), (exp3, seq3));
+
+        // Case 3: Peer 6 truly stayed absent (`None`) -> marks `(past, 0)`.
+        assert!(ctrl.mark_peer_lease_expired_if_unchanged(6, None));
+        let (p6_exp, p6_seq) = *ctrl.peer_leases.lock().get(&6).unwrap();
+        assert!(p6_exp <= Instant::now());
+        assert_eq!(p6_seq, 0);
     }
 
     #[test]
