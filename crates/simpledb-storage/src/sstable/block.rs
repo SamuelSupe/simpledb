@@ -41,7 +41,7 @@ pub const PAX_MODE_DIRECT_ROW: u8 = 0;
 pub const PAX_MODE_MVCC_INLINE_ROW: u8 = 1;
 
 pub const DEFAULT_RESTART_INTERVAL: u16 = 16;
-const MAX_PAX_COLS: usize = 64;
+const MAX_PAX_COLS: usize = 1024;
 const MIN_PAX_ROWS: usize = 4;
 
 /// Compression policy for SST v4 data blocks and metadata sections.
@@ -456,8 +456,8 @@ fn try_encode_pax_plain(entries: &[(B, Ev)], _approx_bytes: usize, compression: 
         Kind(PaxColKind),
         Generic,
     }
-    let mut inferred = [Inferred::Empty; MAX_PAX_COLS];
-    let mut has_null = [false; MAX_PAX_COLS];
+    let mut inferred = vec![Inferred::Empty; col_count];
+    let mut has_null = vec![false; col_count];
     let mut all_spans: Vec<(usize, usize)> = vec![(0, 0); n * col_count];
     let mut mvcc_start_ts = if row_mode == PAX_MODE_MVCC_INLINE_ROW {
         Vec::with_capacity(n)
@@ -523,15 +523,6 @@ fn try_encode_pax_plain(entries: &[(B, Ev)], _approx_bytes: usize, compression: 
         }
     }
 
-    let mut col_kinds = [PaxColKind::AllNull; MAX_PAX_COLS];
-    for ci in 0..col_count {
-        col_kinds[ci] = match inferred[ci] {
-            Inferred::Empty => PaxColKind::AllNull,
-            Inferred::Kind(k) => k,
-            Inferred::Generic => PaxColKind::Generic,
-        };
-    }
-
     // Build Section 1: prefix-compressed restart-point internal keys.
     let interval = DEFAULT_RESTART_INTERVAL as usize;
     let restart_count = n.div_ceil(interval);
@@ -563,7 +554,11 @@ fn try_encode_pax_plain(entries: &[(B, Ev)], _approx_bytes: usize, compression: 
     let bitmap_bytes = n.div_ceil(8);
     let mut col_streams: Vec<(PaxColKind, bool, BytesMut)> = Vec::with_capacity(col_count);
     for ci in 0..col_count {
-        let kind = col_kinds[ci];
+        let kind = match inferred[ci] {
+            Inferred::Empty => PaxColKind::AllNull,
+            Inferred::Kind(k) => k,
+            Inferred::Generic => PaxColKind::Generic,
+        };
         let nullable = match kind {
             PaxColKind::AllNull | PaxColKind::Generic => false,
             _ => has_null[ci],

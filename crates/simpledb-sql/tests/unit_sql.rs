@@ -3,7 +3,7 @@ use simpledb_catalog::{CatalogManager, TenantRegistry};
 use simpledb_common::config::{ObjectStoreConfig, StorageConfig, TxnConfig};
 use simpledb_common::{Datum, Durability, TenantContext};
 use simpledb_sql::{QueryRequestOpts, SqlEngine};
-use simpledb_storage::PrimaryStorage;
+use simpledb_storage::{PrimaryStorage, StorageEngine};
 use simpledb_txn::TxnManager;
 async fn setup_sql() -> (tempfile::TempDir, Arc<SqlEngine>, TenantContext) {
     let tmp = tempfile::tempdir().unwrap(); let (_, sql) = open_sql(tmp.path()).await; (tmp, sql, TenantContext::default_tenant())
@@ -1237,4 +1237,638 @@ async fn constant_aggregates_and_decimal_extrema_regression() {
     assert_eq!(res.rows[0][2].to_string_lossy().as_deref(), Some("10"));
     assert_eq!(res.rows[0][3].to_string_lossy().as_deref(), Some("10"));
     assert_eq!(res.rows[0][4], Datum::Int64(3));
+}
+
+fn assert_rows_exact_with_scale(got: &[Vec<Datum>], expected: &[Vec<Datum>], label: &str) {
+    assert_eq!(got.len(), expected.len(), "{label}: row count mismatch\ngot={got:?}\nexp={expected:?}");
+    for (ri, (gr, er)) in got.iter().zip(expected.iter()).enumerate() {
+        assert_eq!(gr.len(), er.len(), "{label}: col count mismatch at row {ri}");
+        for (ci, (gd, ed)) in gr.iter().zip(er.iter()).enumerate() {
+            match (gd, ed) {
+                (Datum::Float64(a), Datum::Float64(b)) => {
+                    if a.is_nan() && b.is_nan() {
+                        continue;
+                    }
+                    let tol = 1e-11 * a.abs().max(b.abs()).max(1.0);
+                    assert!(
+                        (a - b).abs() <= tol,
+                        "{label}: row {ri} col {ci} float mismatch: got={a:?} exp={b:?}"
+                    );
+                }
+                _ => {
+                    assert_eq!(gd, ed, "{label}: row {ri} col {ci} datum mismatch: got={gd:?} exp={ed:?}");
+                    assert_eq!(
+                        gd.to_string_lossy(),
+                        ed.to_string_lossy(),
+                        "{label}: row {ri} col {ci} formatted scale mismatch: got={gd:?} exp={ed:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn mk_vec_plan(
+    table: &str,
+    where_sql: Option<&str>,
+    group_cols: &[&str],
+    agg_ops: Vec<(&str, simpledb_sql::PartialAggOp)>,
+    order_by_group: bool,
+) -> simpledb_sql::PartialAggPlan {
+    let mut projection_order = Vec::new();
+    for (i, g) in group_cols.iter().enumerate() {
+        projection_order.push((true, i, (*g).to_owned()));
+    }
+    let mut agg_items = Vec::new();
+    for (i, (name, op)) in agg_ops.into_iter().enumerate() {
+        projection_order.push((false, i, name.to_owned()));
+        agg_items.push(simpledb_sql::PartialAggItem { out_name: name.to_owned(), op });
+    }
+    let order_by = if order_by_group {
+        (0..group_cols.len()).map(|i| (i, false)).collect()
+    } else {
+        vec![]
+    };
+    simpledb_sql::PartialAggPlan {
+        database: "default".into(),
+        table: table.into(),
+        table_alias: None,
+        where_sql: where_sql.map(str::to_owned),
+        group_by_sql: group_cols.iter().map(|s| (*s).to_owned()).collect(),
+        group_out_names: group_cols.iter().map(|s| (*s).to_owned()).collect(),
+        projection_order,
+        agg_items,
+        having_sql: None,
+        order_by,
+        nulls_first: vec![],
+        limit: None,
+        offset: 0,
+    }
+}
+
+#[tokio::test]
+async fn phase4_vec_float64_exprs_aggs_and_group_by_oracle_parity() {
+    let dir = tempfile::tempdir().unwrap();
+    let (storage, sql) = open_sql(dir.path()).await;
+    let t = TenantContext::default_tenant();
+    let sid = sql.sessions.open(&t).unwrap();
+    let sopts = || QueryRequestOpts { session_id: Some(sid), ..default_opts() };
+
+    sql.execute(
+        &t,
+        sopts(),
+        "CREATE TABLE f_metrics (id BIGINT PRIMARY KEY, grp DOUBLE, f32 FLOAT, f64 DOUBLE, iv BIGINT, dv DECIMAL(10, 2))",
+        &[],
+    )
+    .await
+    .unwrap();
+
+    // Cover -0.0 vs +0.0 grouping, NULLs, zero divisors, mixed Int/Dec/Float promotion, negatives.
+    let rows_sql = [
+        "(1, 0.0, 1.5, 10.25, 2, 3.50)",
+        "(2, -0.0e0, 2.5, 20.50, 4, 1.25)",
+        "(3, 0.0, NULL, -5.0, 0, 2.00)",
+        "(4, 1.5, 3.0, 12.0, 3, 4.00)",
+        "(5, 1.5, -1.5, 0.0, 0, 0.00)",
+        "(6, -2.25, 4.0, 8.5, -2, -1.50)",
+        "(7, -2.25, 0.5, NULL, 5, 2.50)",
+        "(8, NULL, 2.0, 6.0, 2, 1.00)",
+        "(9, NULL, 1.0, 3.0, 0, 0.50)",
+        "(10, 1.5, 2.0, 9.0, 3, 3.00)",
+    ];
+    sql.execute(&t, sopts(), &format!("INSERT INTO f_metrics VALUES {}", rows_sql.join(",")), &[])
+        .await
+        .unwrap();
+    // Flush to PAX v2 SST, then add two live MemTable rows so BOTH PAX & raw paths execute.
+    storage.flush_memtable().await.unwrap();
+    sql.execute(
+        &t,
+        sopts(),
+        "INSERT INTO f_metrics VALUES (11, -0.0e0, 0.5, 4.0, 2, 1.00), (12, 1.5, 1.0, 5.5, 1, 2.25)",
+        &[],
+    )
+    .await
+    .unwrap();
+
+    let schema = sql.catalog().get_table(t.tenant_id, "default", "f_metrics", None).await.unwrap().unwrap();
+    use simpledb_sql::PartialAggOp as Op;
+    let plans = [
+        mk_vec_plan("f_metrics", None, &["grp"], vec![
+            ("c0", Op::CountStar),
+            ("c1", Op::CountExpr { expr_sql: "f64".into(), distinct: false }),
+            ("s", Op::Sum { expr_sql: "f64".into(), distinct: false }),
+            ("a", Op::Avg { expr_sql: "f64".into(), distinct: false }),
+            ("mn", Op::Min { expr_sql: "f64".into() }),
+            ("mx", Op::Max { expr_sql: "f64".into() }),
+        ], true),
+        mk_vec_plan("f_metrics", None, &["grp"], vec![
+            ("s1", Op::Sum { expr_sql: "f64 + iv".into(), distinct: false }),
+            ("s2", Op::Sum { expr_sql: "f32 * dv".into(), distinct: false }),
+            ("a", Op::Avg { expr_sql: "iv - f64".into(), distinct: false }),
+            ("mn", Op::Min { expr_sql: "-f64".into() }),
+            ("mx", Op::Max { expr_sql: "dv / f32".into() }),
+        ], true),
+        mk_vec_plan("f_metrics", None, &["grp"], vec![
+            ("c", Op::CountExpr { expr_sql: "f64 / iv".into(), distinct: false }),
+            ("s", Op::Sum { expr_sql: "f64 / iv".into(), distinct: false }),
+            ("a", Op::Avg { expr_sql: "f64 / dv".into(), distinct: false }),
+        ], true),
+        mk_vec_plan("f_metrics", Some("f64 >= -5.0 AND f64 <= 25.0"), &["grp"], vec![
+            ("s", Op::Sum { expr_sql: "CASE WHEN iv <> 0 THEN f64 / iv ELSE -f64 END".into(), distinct: false }),
+            ("c", Op::CountExpr { expr_sql: "CASE WHEN f64 > 5.0 THEN f64 + dv ELSE 0 END".into(), distinct: false }),
+        ], true),
+        mk_vec_plan("f_metrics", Some("f64 > 0.0"), &[], vec![
+            ("c0", Op::CountStar),
+            ("c1", Op::CountExpr { expr_sql: "f64".into(), distinct: false }),
+            ("s", Op::Sum { expr_sql: "f64 + f32 * 2.0".into(), distinct: false }),
+            ("a", Op::Avg { expr_sql: "f64 / 2".into(), distinct: false }),
+            ("mn", Op::Min { expr_sql: "f64 - dv".into() }),
+            ("mx", Op::Max { expr_sql: "f64 * iv".into() }),
+        ], false),
+    ];
+
+    let queries = [
+        // 1. GROUP BY double_col: -0.0 and +0.0 must coalesce into ONE group; NULL gets its own group!
+        "SELECT grp, COUNT(*), COUNT(f64), SUM(f64), AVG(f64), MIN(f64), MAX(f64) FROM f_metrics GROUP BY grp ORDER BY grp",
+        // 2. Float64 arithmetic (+, -, *, /, unary -) and Int/Dec <-> Float promotion
+        "SELECT grp, SUM(f64 + iv), SUM(f32 * dv), AVG(iv - f64), MIN(-f64), MAX(dv / f32) FROM f_metrics GROUP BY grp ORDER BY grp",
+        // 3. Division by zero -> NULL + warning 1365
+        "SELECT grp, COUNT(f64 / iv), SUM(f64 / iv), AVG(f64 / dv) FROM f_metrics GROUP BY grp ORDER BY grp",
+        // 4. Short-circuit CASE WHEN avoiding division by zero on untaken branch + Float64 WHERE filter
+        "SELECT grp, SUM(CASE WHEN iv <> 0 THEN f64 / iv ELSE -f64 END), COUNT(CASE WHEN f64 > 5.0 THEN f64 + dv ELSE 0 END) FROM f_metrics WHERE f64 >= -5.0 AND f64 <= 25.0 GROUP BY grp ORDER BY grp",
+        // 5. Ungrouped global aggregates on Float64 expressions
+        "SELECT COUNT(*), COUNT(f64), SUM(f64 + f32 * 2.0), AVG(f64 / 2), MIN(f64 - dv), MAX(f64 * iv) FROM f_metrics WHERE f64 > 0.0",
+    ];
+
+    for (qi, (q, plan)) in queries.iter().zip(plans.iter()).enumerate() {
+        assert!(
+            simpledb_sql::vec_batch::try_compile_vec_agg(&schema, plan).is_some(),
+            "query #{qi} must compile vectorized: {q}"
+        );
+        let vec_out = sql.execute(&t, sopts(), q, &[]).await.unwrap();
+        let vec_warns = sql.execute(&t, sopts(), "SHOW WARNINGS", &[]).await.unwrap().rows;
+
+        let oracle_q = q.replace("FROM f_metrics", "FROM (SELECT * FROM f_metrics) AS _orc");
+        let orc_out = sql.execute(&t, sopts(), &oracle_q, &[]).await.unwrap();
+        let orc_warns = sql.execute(&t, sopts(), "SHOW WARNINGS", &[]).await.unwrap().rows;
+
+        assert_rows_exact_with_scale(&vec_out.rows, &orc_out.rows, &format!("float64 query #{qi}"));
+        assert_eq!(
+            vec_warns.is_empty(),
+            orc_warns.is_empty(),
+            "query #{qi} warning presence mismatch: vec={vec_warns:?} orc={orc_warns:?}"
+        );
+        if qi == 0 {
+            // Groups: NULL, -2.25, 0.0 (combining -0.0 and +0.0!), 1.5 => exactly 4 groups!
+            assert_eq!(vec_out.rows.len(), 4, "-0.0 and +0.0 must form a single group");
+        }
+        if qi == 2 {
+            // Division by zero must emit warning 1365 (3 rows iv=0 + 1 row dv=0 -> 4 with CSE).
+            assert_eq!(vec_warns.len(), 4, "expected 4 CSE warning 1365s for division by zero: {vec_warns:?}");
+            assert!(vec_warns.iter().all(|w| w[1] == Datum::Int64(1365)));
+        }
+        if qi == 3 {
+            // Short-circuit CASE WHEN iv <> 0 THEN f64 / iv ELSE -f64 END must emit ZERO warnings!
+            assert!(vec_warns.is_empty(), "short-circuited CASE WHEN must not emit div-by-zero warning: {vec_warns:?}");
+        }
+    }
+    // Distinct divisions without duplicate CSE expression match warning count 1-to-1 with oracle.
+    let q_div_exact = "SELECT grp, SUM(f64 / iv), AVG(f64 / dv) FROM f_metrics GROUP BY grp ORDER BY grp";
+    let v_out = sql.execute(&t, sopts(), q_div_exact, &[]).await.unwrap();
+    let v_w = sql.execute(&t, sopts(), "SHOW WARNINGS", &[]).await.unwrap().rows;
+    let o_out = sql.execute(&t, sopts(), &q_div_exact.replace("FROM f_metrics", "FROM (SELECT * FROM f_metrics) AS _orc"), &[]).await.unwrap();
+    let o_w = sql.execute(&t, sopts(), "SHOW WARNINGS", &[]).await.unwrap().rows;
+    assert_rows_exact_with_scale(&v_out.rows, &o_out.rows, "distinct div exact warning count");
+    assert_eq!(v_w.len(), o_w.len());
+    assert_eq!(v_w.len(), 4);
+
+    // Strict DML INSERT ... SELECT with ERROR_FOR_DIVISION_BY_ZERO vs DIV_BY_ZERO_NULL.
+    sql.execute(&t, sopts(), "CREATE TABLE f_out (grp DOUBLE, s DOUBLE)", &[]).await.unwrap();
+    sql.execute(&t, sopts(), "SET sql_mode = 'STRICT_TRANS_TABLES,ERROR_FOR_DIVISION_BY_ZERO'", &[])
+        .await
+        .unwrap();
+    let err = sql
+        .execute(&t, sopts(), "INSERT INTO f_out SELECT grp, SUM(f64 / iv) FROM f_metrics GROUP BY grp", &[])
+        .await;
+    assert!(matches!(err, Err(simpledb_common::DbError::DivisionByZero)), "expected DivisionByZero in strict DML, got {err:?}");
+
+    sql.execute(&t, sopts(), "SET sql_mode = 'STRICT_TRANS_TABLES,ERROR_FOR_DIVISION_BY_ZERO,DIV_BY_ZERO_NULL'", &[])
+        .await
+        .unwrap();
+    sql.execute(&t, sopts(), "INSERT INTO f_out SELECT grp, SUM(f64 / iv) FROM f_metrics GROUP BY grp", &[])
+        .await
+        .unwrap();
+    let out_rows = sql.execute(&t, sopts(), "SELECT COUNT(*) FROM f_out", &[]).await.unwrap().rows;
+    assert_eq!(out_rows, vec![vec![Datum::Int64(4)]]);
+    storage.graceful_shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn phase4_vec_exact_int_decimal_division_oracle_parity() {
+    let dir = tempfile::tempdir().unwrap();
+    let (storage, sql) = open_sql(dir.path()).await;
+    let t = TenantContext::default_tenant();
+    let sid = sql.sessions.open(&t).unwrap();
+    let sopts = || QueryRequestOpts { session_id: Some(sid), ..default_opts() };
+
+    sql.execute(
+        &t,
+        sopts(),
+        "CREATE TABLE div_t (id BIGINT PRIMARY KEY, g INT, a BIGINT, b BIGINT, da DECIMAL(14, 2), db DECIMAL(12, 3))",
+        &[],
+    )
+    .await
+    .unwrap();
+    sql.execute(
+        &t,
+        sopts(),
+        "INSERT INTO div_t VALUES \
+         (1, 1, 1, 2, 5.05, 0.014),\
+         (2, 1, 1, 3, -1.00, 2.000),\
+         (3, 1, -1, 2, 0.00, -3.000),\
+         (4, 1, 0, -3, 12.34, 0.000),\
+         (5, 2, -1, 1000000, 7.50, 3.000),\
+         (6, 2, 2, 3, 100.00, 7.000),\
+         (7, 2, 10, 0, NULL, 0.000),\
+         (8, 2, NULL, 0, 99.99, 9.000),\
+         (9, 3, -7, 4, -50.25, -4.000),\
+         (10, 3, 15, -6, 1.25, 3.000)",
+        &[],
+    )
+    .await
+    .unwrap();
+    storage.flush_memtable().await.unwrap();
+
+    let schema = sql.catalog().get_table(t.tenant_id, "default", "div_t", None).await.unwrap().unwrap();
+    use simpledb_sql::PartialAggOp as Op;
+    let plans = [
+        mk_vec_plan("div_t", None, &["g"], vec![
+            ("c", Op::CountExpr { expr_sql: "a / b".into(), distinct: false }),
+            ("s", Op::Sum { expr_sql: "a / b".into(), distinct: false }),
+            ("mn", Op::Min { expr_sql: "a / b".into() }),
+            ("mx", Op::Max { expr_sql: "a / b".into() }),
+        ], true),
+        mk_vec_plan("div_t", None, &["g"], vec![
+            ("s", Op::Sum { expr_sql: "da / db".into(), distinct: false }),
+            ("mn", Op::Min { expr_sql: "da / db".into() }),
+            ("mx", Op::Max { expr_sql: "da / db".into() }),
+            ("a", Op::Avg { expr_sql: "da / b".into(), distinct: false }),
+        ], true),
+        mk_vec_plan("div_t", None, &["g"], vec![
+            ("s1", Op::Sum { expr_sql: "a / db".into(), distinct: false }),
+            ("s2", Op::Sum { expr_sql: "(a + 1) / b".into(), distinct: false }),
+            ("s3", Op::Sum { expr_sql: "CASE WHEN b <> 0 THEN a / b ELSE 0 END".into(), distinct: false }),
+        ], true),
+        mk_vec_plan("div_t", None, &[], vec![
+            ("c", Op::CountExpr { expr_sql: "a / b".into(), distinct: false }),
+            ("s1", Op::Sum { expr_sql: "a / b".into(), distinct: false }),
+            ("s2", Op::Sum { expr_sql: "da / db".into(), distinct: false }),
+            ("mn", Op::Min { expr_sql: "a / db".into() }),
+            ("mx", Op::Max { expr_sql: "da / b".into() }),
+        ], false),
+    ];
+    let queries = [
+        "SELECT g, COUNT(a / b), SUM(a / b), MIN(a / b), MAX(a / b) FROM div_t GROUP BY g ORDER BY g",
+        "SELECT g, SUM(da / db), MIN(da / db), MAX(da / db), AVG(da / b) FROM div_t GROUP BY g ORDER BY g",
+        "SELECT g, SUM(a / db), SUM((a + 1) / b), SUM(CASE WHEN b <> 0 THEN a / b ELSE 0 END) FROM div_t GROUP BY g ORDER BY g",
+        "SELECT COUNT(a / b), SUM(a / b), SUM(da / db), MIN(a / db), MAX(da / b) FROM div_t",
+    ];
+    for (qi, plan) in plans.iter().enumerate() {
+        assert!(
+            simpledb_sql::vec_batch::try_compile_vec_agg(&schema, plan).is_some(),
+            "div query #{qi} must compile vectorized"
+        );
+    }
+
+    // Verify default (4) AND custom div_precision_increment = 0, 2, 6 stay vectorized and match bit-for-bit!
+    for inc in [4u8, 0, 2, 6] {
+        sql.execute(&t, sopts(), &format!("SET div_precision_increment = {inc}"), &[]).await.unwrap();
+        for (qi, q) in queries.iter().enumerate() {
+            let vec_out = sql.execute(&t, sopts(), q, &[]).await.unwrap();
+            let orc_q = q.replace("FROM div_t", "FROM (SELECT * FROM div_t) AS _orc");
+            let orc_out = sql.execute(&t, sopts(), &orc_q, &[]).await.unwrap();
+            assert_rows_exact_with_scale(&vec_out.rows, &orc_out.rows, &format!("div inc={inc} q#{qi}"));
+        }
+    }
+
+    // scale > 28 (div_precision_increment = 29): cleanly falls back to scalar BigDecimal and matches bit-for-bit!
+    sql.execute(&t, sopts(), "SET div_precision_increment = 29", &[]).await.unwrap();
+    let vec_29 = sql.execute(&t, sopts(), queries[0], &[]).await.unwrap();
+    let orc_29 = sql.execute(&t, sopts(), &queries[0].replace("FROM div_t", "FROM (SELECT * FROM div_t) AS _orc"), &[]).await.unwrap();
+    assert_rows_exact_with_scale(&vec_29.rows, &orc_29.rows, "div inc=29 fallback");
+
+    // Runtime u128 overflow fallback: huge dividend * 10^22 overflows u128 -> cleanly falls back to scalar BigDecimal!
+    sql.execute(&t, sopts(), "SET div_precision_increment = 22", &[]).await.unwrap();
+    sql.execute(&t, sopts(), "INSERT INTO div_t VALUES (99, 9, 9000000000000000000, 3, 999999999999.99, 0.007)", &[])
+        .await
+        .unwrap();
+    let q_ov = "SELECT g, SUM(a / b), MIN(a / b) FROM div_t WHERE g = 9 GROUP BY g";
+    let vec_ov = sql.execute(&t, sopts(), q_ov, &[]).await.unwrap();
+    let orc_ov = sql.execute(&t, sopts(), &q_ov.replace("FROM div_t", "FROM (SELECT * FROM div_t) AS _orc"), &[]).await.unwrap();
+    assert_rows_exact_with_scale(&vec_ov.rows, &orc_ov.rows, "div overflow fallback");
+
+    storage.graceful_shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn phase4_vec_multi_group_by_5_8_16_cols_oracle_parity() {
+    let dir = tempfile::tempdir().unwrap();
+    let (storage, sql) = open_sql(dir.path()).await;
+    let t = TenantContext::default_tenant();
+
+    sql.execute(
+        &t,
+        default_opts(),
+        "CREATE TABLE mg (\
+         id BIGINT PRIMARY KEY, \
+         g1 INT, g2 BIGINT, g3 DOUBLE, g4 DATE, \
+         g5 DECIMAL(10, 2), g6 VARCHAR(32) COLLATE utf8mb4_general_ci, g7 BOOLEAN, g8 BIGINT UNSIGNED, \
+         g9 VARCHAR(40) COLLATE utf8mb4_bin, g10 FLOAT, g11 INT, g12 DECIMAL(8, 2), \
+         g13 DATE, g14 VARCHAR(24), g15 BOOLEAN, g16 DOUBLE, \
+         v_int BIGINT, v_dbl DOUBLE, v_dec DECIMAL(10, 2))",
+        &[],
+    )
+    .await
+    .unwrap();
+
+    // Insert 120 rows producing > 8 distinct groups (to exercise both linear small_keys and FNV FastMap),
+    // mixing NULLs, -0.0/+0.0, short <=16B InlineStr16 & long >16B StrLong, CI collation case variants.
+    let mut vals = Vec::new();
+    for i in 1..=120i64 {
+        let b = i % 15;
+        let g1 = if b == 0 { "NULL".into() } else { format!("{}", b % 5) };
+        let g2 = format!("{}", b % 4);
+        let g3 = if b == 1 { "-0.0e0".into() } else if b == 2 { "0.0e0".into() } else { format!("{}.5", b % 3) };
+        let g4 = if b == 3 { "NULL".into() } else { format!("'2025-01-{:02}'", (b % 3) + 1) };
+        let g5 = format!("{}.25", b % 4);
+        let g6 = if i % 2 == 0 { format!("'Tag_{}'", b % 3) } else { format!("'tag_{}'", b % 3) };
+        let g7 = if b % 2 == 0 { "TRUE" } else { "FALSE" };
+        let g8 = format!("{}", 10_000_000_000u64 + (b as u64 % 3));
+        let g9 = format!("'long_str_key_payload_{:02}'", b % 4); // > 16 bytes -> KeyAtom::StrLong
+        let g10 = format!("{}.25", b % 3);
+        let g11 = format!("{}", b % 5);
+        let g12 = format!("{}.50", b % 3);
+        let g13 = format!("'2025-02-{:02}'", (b % 3) + 1);
+        let g14 = if b == 4 { "NULL".into() } else { format!("'s{}'", b % 3) };
+        let g15 = if b % 3 == 0 { "TRUE" } else { "FALSE" };
+        let g16 = if b % 2 == 0 { "-0.0e0" } else { "0.0e0" };
+        vals.push(format!(
+            "({i},{g1},{g2},{g3},{g4},{g5},{g6},{g7},{g8},{g9},{g10},{g11},{g12},{g13},{g14},{g15},{g16},{},{}.5,{}.10)",
+            i * 3,
+            i,
+            i
+        ));
+    }
+    sql.execute(&t, default_opts(), &format!("INSERT INTO mg VALUES {}", vals.join(",")), &[])
+        .await
+        .unwrap();
+    storage.flush_memtable().await.unwrap();
+
+    let schema = sql.catalog().get_table(t.tenant_id, "default", "mg", None).await.unwrap().unwrap();
+    use simpledb_sql::PartialAggOp as Op;
+
+    let p5 = mk_vec_plan("mg", None, &["g1", "g2", "g3", "g4", "g5"], vec![
+        ("c", Op::CountStar),
+        ("s", Op::Sum { expr_sql: "v_int".into(), distinct: false }),
+        ("a", Op::Avg { expr_sql: "v_dbl".into(), distinct: false }),
+        ("mn", Op::Min { expr_sql: "v_dec".into() }),
+        ("mx", Op::Max { expr_sql: "v_dbl".into() }),
+    ], true);
+    let p8 = mk_vec_plan("mg", None, &["g1", "g2", "g3", "g4", "g5", "g6", "g7", "g8"], vec![
+        ("c", Op::CountStar),
+        ("s", Op::Sum { expr_sql: "v_int + v_dec".into(), distinct: false }),
+        ("a", Op::Avg { expr_sql: "v_dbl".into(), distinct: false }),
+    ], true);
+    let p16 = mk_vec_plan(
+        "mg",
+        None,
+        &["g1", "g2", "g3", "g4", "g5", "g6", "g7", "g8", "g9", "g10", "g11", "g12", "g13", "g14", "g15", "g16"],
+        vec![
+            ("c", Op::CountStar),
+            ("s", Op::Sum { expr_sql: "v_int".into(), distinct: false }),
+            ("a", Op::Avg { expr_sql: "v_dbl / 2".into(), distinct: false }),
+            ("mx", Op::Max { expr_sql: "v_dec".into() }),
+        ],
+        true,
+    );
+
+    let q5 = "SELECT g1, g2, g3, g4, g5, COUNT(*), SUM(v_int), AVG(v_dbl), MIN(v_dec), MAX(v_dbl) \
+              FROM mg GROUP BY g1, g2, g3, g4, g5 ORDER BY g1, g2, g3, g4, g5";
+    let q8 = "SELECT g1, g2, g3, g4, g5, g6, g7, g8, COUNT(*), SUM(v_int + v_dec), AVG(v_dbl) \
+              FROM mg GROUP BY g1, g2, g3, g4, g5, g6, g7, g8 ORDER BY g1, g2, g3, g4, g5, g6, g7, g8";
+    let q16 = "SELECT g1, g2, g3, g4, g5, g6, g7, g8, g9, g10, g11, g12, g13, g14, g15, g16, \
+               COUNT(*), SUM(v_int), AVG(v_dbl / 2), MAX(v_dec) \
+               FROM mg GROUP BY g1, g2, g3, g4, g5, g6, g7, g8, g9, g10, g11, g12, g13, g14, g15, g16 \
+               ORDER BY g1, g2, g3, g4, g5, g6, g7, g8, g9, g10, g11, g12, g13, g14, g15, g16";
+
+    for (label, q, plan) in [("gb5", q5, &p5), ("gb8", q8, &p8), ("gb16", q16, &p16)] {
+        assert!(
+            simpledb_sql::vec_batch::try_compile_vec_agg(&schema, plan).is_some(),
+            "{label}: try_compile_vec_agg must succeed"
+        );
+        let vec_out = sql.execute(&t, default_opts(), q, &[]).await.unwrap();
+        let orc_q = q.replace("FROM mg", "FROM (SELECT * FROM mg) AS _orc");
+        let orc_out = sql.execute(&t, default_opts(), &orc_q, &[]).await.unwrap();
+        assert_rows_exact_with_scale(&vec_out.rows, &orc_out.rows, label);
+        assert!(vec_out.rows.len() > 8, "{label}: expected > 8 distinct groups to exercise Multi FastMap, got {}", vec_out.rows.len());
+    }
+
+    // Also verify direct Cell partial_agg path (`execute_partial_agg_on_cell` + `merge_for_schema`) on 16-col GROUP BY!
+    let eng_dyn: Arc<dyn simpledb_storage::StorageEngine> = storage.clone();
+    let plan16 = p16;
+    let mut perc_muts = Vec::new();
+    let raw_rows = sql.execute(&t, default_opts(), "SELECT * FROM mg", &[]).await.unwrap().rows;
+    let perc = simpledb_storage::PercolatorStorage::new(eng_dyn.clone());
+    for row in &raw_rows {
+        let pk_suf = simpledb_common::codec::encode_pk_suffix(std::slice::from_ref(&row[0]));
+        let lk = simpledb_common::codec::encode_mvcc_row_logical_key(&pk_suf);
+        let enc = simpledb_common::codec::encode_row_inline_datums(row);
+        perc_muts.push(simpledb_storage::PercolatorMutation {
+            logical_key: lk,
+            kind: simpledb_storage::MutationKind::Put(enc),
+        });
+    }
+    let cts = perc.commit_1pc(t.tenant_id, schema.table_id, 500, perc_muts).await.unwrap();
+    storage.flush_memtable().await.unwrap();
+    let batch = simpledb_sql::execute_partial_agg_on_cell(&eng_dyn, &schema, t.tenant_id, &plan16, cts + 1)
+        .await
+        .unwrap();
+    let merged = simpledb_sql::partial_agg::merge_for_schema(&plan16, vec![batch], cts + 1, Some(&schema)).unwrap();
+    let expected16 = sql
+        .execute(&t, default_opts(), &q16.replace("FROM mg", "FROM (SELECT * FROM mg) AS _orc"), &[])
+        .await
+        .unwrap()
+        .rows;
+    // Compare row counts and numeric/datum values (normalize Int/Decimal SUM in distributed mode).
+    assert_eq!(merged.rows.len(), expected16.len());
+    for (mr, er) in merged.rows.iter().zip(expected16.iter()) {
+        assert_eq!(mr.len(), er.len());
+        for (md, ed) in mr.iter().zip(er.iter()) {
+            assert_eq!(md, ed);
+        }
+    }
+    storage.graceful_shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn phase4_wide_table_80_cols_pax_selection_and_fast_vec_agg_e2e() {
+    let dir = tempfile::tempdir().unwrap();
+    let scfg = StorageConfig {
+        object_store: ObjectStoreConfig::LocalFs { root: dir.path().to_string_lossy().into() },
+        group_commit_interval_ms: 2,
+        sst_block_size_bytes: 16 << 10,
+        blob_inline_threshold_bytes: 128,
+        ..Default::default()
+    };
+    let storage = PrimaryStorage::open(scfg.clone()).await.unwrap();
+    let tenants = TenantRegistry::new(storage.clone());
+    tenants.bootstrap().await.unwrap();
+    let sql = SqlEngine::new(
+        storage.clone(),
+        TxnManager::new("wide80", TxnConfig::default(), storage.clone()),
+        CatalogManager::new(storage.clone()),
+        tenants,
+        scfg.blob_inline_threshold_bytes,
+        500,
+    );
+    let t = TenantContext::default_tenant();
+
+    // Build an 80-column wide table (id + c1..c79) with mixed BigInt, Double, Decimal, Date, Varchar.
+    let mut col_defs = vec!["id BIGINT PRIMARY KEY".to_owned()];
+    for ci in 1..80usize {
+        let ty = if ci == 50 {
+            "BIGINT"
+        } else if ci == 51 || ci == 75 || ci == 78 {
+            "DOUBLE"
+        } else {
+            match ci % 5 {
+                0 => "BIGINT",
+                1 => "DOUBLE",
+                2 => "DECIMAL(10, 2)",
+                3 => "DATE",
+                _ => "VARCHAR(32)",
+            }
+        };
+        col_defs.push(format!("c{ci} {ty}"));
+    }
+    sql.execute(&t, default_opts(), &format!("CREATE TABLE w80 ({})", col_defs.join(", ")), &[])
+        .await
+        .unwrap();
+
+    // Insert 120 rows so PAX v2 SST spans multiple blocks with monotonic c50 = id * 10.
+    for batch_start in (1..=120i64).step_by(30) {
+        let mut row_strs = Vec::new();
+        for id in batch_start..(batch_start + 30) {
+            let mut cells = vec![id.to_string()];
+            for ci in 1..80usize {
+                let v = if ci == 50 {
+                    format!("{}", id * 10)
+                } else if ci == 51 {
+                    format!("{}.5", id)
+                } else if ci == 75 || ci == 78 {
+                    format!("{}.25", (id % 20) + 1)
+                } else {
+                    match ci % 5 {
+                        0 => format!("{}", (id % 7) + 1),
+                        1 => format!("{}.5", id % 5),
+                        2 => format!("{}.25", (id % 6) + 1),
+                        3 => format!("'2025-03-{:02}'", (id % 5) + 1),
+                        _ => format!("'k{ci}_{}'", id % 4),
+                    }
+                };
+                cells.push(v);
+            }
+            row_strs.push(format!("({})", cells.join(",")));
+        }
+        sql.execute(&t, default_opts(), &format!("INSERT INTO w80 VALUES {}", row_strs.join(",")), &[])
+            .await
+            .unwrap();
+    }
+    storage.flush_memtable().await.unwrap();
+
+    let schema = sql.catalog().get_table(t.tenant_id, "default", "w80", None).await.unwrap().unwrap();
+    assert_eq!(schema.columns.len(), 80);
+
+    // 1. fast_vec_group_agg on 80-col PAX table with 6 high-index GROUP BY columns (including col 63, 70, 79),
+    //    Float64 division + ZoneMap predicate on col 50!
+    use simpledb_sql::PartialAggOp as Op;
+    let plan = mk_vec_plan(
+        "w80",
+        Some("c50 >= 200 AND c50 <= 500"),
+        &["c5", "c25", "c50", "c63", "c70", "c79"],
+        vec![
+            ("c", Op::CountStar),
+            ("s", Op::Sum { expr_sql: "c75 + c78 / c10".into(), distinct: false }),
+            ("a", Op::Avg { expr_sql: "c51".into(), distinct: false }),
+            ("mn", Op::Min { expr_sql: "c78".into() }),
+            ("mx", Op::Max { expr_sql: "c75".into() }),
+        ],
+        true,
+    );
+    let q_wide = "SELECT c5, c25, c50, c63, c70, c79, COUNT(*), SUM(c75 + c78 / c10), AVG(c51), MIN(c78), MAX(c75) \
+                  FROM w80 WHERE c50 >= 200 AND c50 <= 500 \
+                  GROUP BY c5, c25, c50, c63, c70, c79 \
+                  ORDER BY c5, c25, c50, c63, c70, c79";
+    assert!(
+        simpledb_sql::vec_batch::try_compile_vec_agg(&schema, &plan).is_some(),
+        "80-col 6-key GROUP BY with Float64 / must compile vectorized"
+    );
+    let vec_out = sql.execute(&t, default_opts(), q_wide, &[]).await.unwrap();
+    let orc_out = sql
+        .execute(&t, default_opts(), &q_wide.replace("FROM w80", "FROM (SELECT * FROM w80) AS _orc"), &[])
+        .await
+        .unwrap();
+    assert_rows_exact_with_scale(&vec_out.rows, &orc_out.rows, "wide80 fast_vec_group_agg");
+    assert_eq!(vec_out.rows.len(), 31); // id = 20..=50 -> 31 distinct c50 values!
+
+    // 2. CellTask + selection.rs columnar scan projecting 32 wide columns across PAX v2 SST!
+    let eng_dyn: Arc<dyn simpledb_storage::StorageEngine> = storage.clone();
+    let perc = simpledb_storage::PercolatorStorage::new(eng_dyn.clone());
+    let all_rows = sql.execute(&t, default_opts(), "SELECT * FROM w80", &[]).await.unwrap().rows;
+    let mut muts = Vec::with_capacity(all_rows.len());
+    for row in &all_rows {
+        let pk_suf = simpledb_common::codec::encode_pk_suffix(std::slice::from_ref(&row[0]));
+        let lk = simpledb_common::codec::encode_mvcc_row_logical_key(&pk_suf);
+        muts.push(simpledb_storage::PercolatorMutation {
+            logical_key: lk,
+            kind: simpledb_storage::MutationKind::Put(simpledb_common::codec::encode_row_inline_datums(row)),
+        });
+    }
+    let cts = perc.commit_1pc(t.tenant_id, schema.table_id, 1000, muts).await.unwrap();
+    storage.flush_memtable().await.unwrap();
+
+    let proj32: Vec<usize> = (0..32).map(|i| (i * 80) / 32).collect();
+    let task_spec = simpledb_sql::cell_task::CellTaskSpec {
+        version: simpledb_sql::cell_task::CELL_TASK_VERSION,
+        scan: simpledb_sql::cell_task::CellScanSpec {
+            alias: "w80".into(),
+            columns: proj32.clone(),
+            filters: vec!["c50 >= 200 AND c50 <= 350 AND id < c50".into()],
+            access: simpledb_sql::cell_task::CellAccess::Full,
+            runtime_filters: vec![],
+        },
+        stages: vec![],
+    };
+    let out = simpledb_sql::cell_task::execute_cell_task(
+        &eng_dyn,
+        &schema,
+        None,
+        t.tenant_id,
+        cts + 1,
+        task_spec,
+        simpledb_sql::dist_cell::CellBudget::new(),
+    )
+    .await
+    .unwrap();
+    let simpledb_sql::cell_task::CellTaskOutput::Rows { rows: mut ct_rows, .. } = out else {
+        panic!("expected CellTaskOutput::Rows");
+    };
+    ct_rows.sort_by(|a, b| a[0].cmp(&b[0]));
+    assert_eq!(ct_rows.len(), 16); // id = 20..=35
+    for (idx, row) in ct_rows.iter().enumerate() {
+        assert_eq!(row.len(), 32);
+        let expected_id = 20 + idx as i64;
+        assert_eq!(row[0], Datum::Int64(expected_id));
+    }
+    storage.graceful_shutdown().await.unwrap();
 }

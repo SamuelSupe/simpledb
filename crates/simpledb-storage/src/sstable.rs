@@ -31,7 +31,7 @@ use std::{
 
 pub const SST_MAGIC_V4: &[u8; 8] = b"SMDBSST4";
 const FOOTER_LEN: usize = 64;
-const MAX_ZONEMAP_COLS: usize = 16;
+const MAX_ZONEMAP_COLS: usize = 64;
 const COMPACT_PREFETCH_BLOCKS: usize = 16;
 pub(crate) const MIN_ENCODED_BLOCK_BYTES: usize = 5;
 pub(crate) const MAX_ENCODED_BLOCK_BYTES: usize = crate::wal::MAX_LZ4_DECOMPRESS_BYTES + 64;
@@ -174,8 +174,11 @@ fn is_native_row_key(uk: &[u8]) -> bool {
 
 fn build_block_zonemap(entries: &[(B, Ev)]) -> BlockZoneMap {
     use simpledb_common::codec::{MVCC_SUBTAG_ROW, cell_tags, is_mvcc_write_key};
-    let mut accs = [ZoneColAcc::Empty; MAX_ZONEMAP_COLS];
-    let mut nulls = [0u32; MAX_ZONEMAP_COLS];
+    if entries.is_empty() {
+        return BlockZoneMap::default();
+    }
+    let mut accs: Vec<ZoneColAcc> = Vec::new();
+    let mut nulls: Vec<u32> = Vec::new();
     let mut min_col_count = MAX_ZONEMAP_COLS;
     let mut block_tbl: Option<&[u8]> = None;
     let mut has_non_pure_row = false;
@@ -205,19 +208,24 @@ fn build_block_zonemap(entries: &[(B, Ev)]) -> BlockZoneMap {
         };
         // Bug B4 fix: Require every entry in a ZoneMap-enabled block to belong to the SAME
         // `(tenant_id, table_id, tag)` (bytes 0..15) so cross-table or mixed-mode boundary blocks stay conservative.
-        if let Some(prev_tbl) = block_tbl {
+        let col_count = u16::from_le_bytes([raw_row[0], raw_row[1]]) as usize;
+        let lim = if let Some(prev_tbl) = block_tbl {
             if prev_tbl != &uk[..15] {
                 has_non_pure_row = true;
                 break;
             }
+            // Bug B4 fix: Track minimum column count across all rows in the block so any column
+            // added via `ALTER TABLE ADD COLUMN ... DEFAULT` (`ci >= min_col_count`) is never emitted.
+            min_col_count = min_col_count.min(col_count);
+            min_col_count
         } else {
             block_tbl = Some(&uk[..15]);
-        }
-        let col_count = u16::from_le_bytes([raw_row[0], raw_row[1]]) as usize;
-        let lim = col_count.min(MAX_ZONEMAP_COLS);
-        // Bug B4 fix: Track minimum column count across all rows in the block so any column
-        // added via `ALTER TABLE ADD COLUMN ... DEFAULT` (`ci >= min_col_count`) is never emitted.
-        min_col_count = min_col_count.min(lim);
+            let first_lim = col_count.min(MAX_ZONEMAP_COLS);
+            accs.resize(first_lim, ZoneColAcc::Empty);
+            nulls.resize(first_lim, 0);
+            min_col_count = first_lim;
+            first_lim
+        };
         let mut pos = 2usize;
         for ci in 0..lim {
             let Some(&tag) = raw_row.get(pos) else {
@@ -520,7 +528,11 @@ impl SstFooterMeta {
             .iter()
             .map(|e| e.first_internal_key.len() + 32)
             .sum();
-        let zm_bytes: usize = self.zonemaps.iter().map(|z| z.cols.len() * 24 + 16).sum();
+        let zm_bytes: usize = self
+            .zonemaps
+            .iter()
+            .map(|z| z.cols.len() * 24 + z.null_counts.len() * 8 + 16)
+            .sum();
         self.bloom
             .approx_bytes()
             .saturating_add(index_bytes)
@@ -3521,5 +3533,247 @@ mod tests {
         assert_eq!(peek_ev, &Ev::Put(B::from_static(b"v2")));
         let owned = cur.blk_cur.as_ref().unwrap().current_owned();
         assert_eq!(owned.1, Ev::Put(B::from_static(b"v2")));
+    }
+
+    #[tokio::test]
+    async fn phase4_wide_table_100_and_200_cols_pax_v2_projection_zonemap_and_compat() {
+        use simpledb_common::Decimal;
+        use simpledb_common::codec::{decode_row_datums, encode_row_inline_datums, encode_row_key};
+
+        let make_wide_row = |pk: i64, ncols: usize| -> Vec<Datum> {
+            let mut row = Vec::with_capacity(ncols);
+            for ci in 0..ncols {
+                let d = if ci == 0 {
+                    Datum::Int64(pk)
+                } else if ci == 50 {
+                    // Strictly monotonic across rows so ZoneMap at col 50 cleanly separates blocks.
+                    Datum::Int64(10_000 + pk * 10)
+                } else if ci == 51 {
+                    Datum::Float64(100.0 + pk as f64 * 0.5)
+                } else if ci == 63 {
+                    Datum::Int64(pk * 100 + 63)
+                } else if ci == 100 {
+                    Datum::String(format!("c100-{pk:04}"))
+                } else if ci == ncols - 1 {
+                    Datum::Decimal(Decimal::new(pk * 100 + ci as i64, 2))
+                } else if ci % 11 == 0 {
+                    Datum::Null
+                } else {
+                    match ci % 6 {
+                        0 => Datum::Int64(pk * 3 + ci as i64),
+                        1 => Datum::Float64(pk as f64 + ci as f64 * 0.25),
+                        2 => Datum::Date(19_000 + (pk as i32) + (ci as i32)),
+                        3 => Datum::Bool((pk + ci as i64) % 2 == 0),
+                        4 => Datum::String(format!("s{ci:03}_{pk:04}_pad_abcdefgh")),
+                        _ => Datum::UInt64((pk as u64) * 10 + ci as u64),
+                    }
+                };
+                row.push(d);
+            }
+            row
+        };
+
+        // 1. 100-column wide table (direct native rows): PAX v2 round-trip, selective projection,
+        //    and ZoneMap pruning at col 50 & col 51 (beyond old MAX_ZONEMAP_COLS=16 ceiling).
+        {
+            let (tid, tbl, ncols, nrows) = (1u64, 100u32, 100usize, 120i64);
+            let mut builder = SstBuilder::with_options(16 << 10, 10, SstCompression::Lz4, true);
+            for pk in 0..nrows {
+                let rk = encode_row_key(tid, tbl, &[Datum::Int64(pk)]);
+                let raw = encode_row_inline_datums(&make_wide_row(pk, ncols));
+                builder.add(encode_mvcc_key(&rk, 100), Ev::Put(raw)).unwrap();
+            }
+            let built = builder.finish().unwrap();
+            let store = Osc::new(&simpledb_common::config::ObjectStoreConfig::Memory).unwrap();
+            let path = "sst/wide100.sst";
+            store.put(path, built.bytes.clone()).await.unwrap();
+            let meta = mk_meta("wide100", path, &built);
+            let cache = Tc::new(8 << 20, None);
+            let reader = SstReader::open(store.clone(), cache.clone(), &meta, 1024).await.unwrap();
+
+            assert!(reader.0.index.len() >= 4, "expected >= 4 blocks for 100-col table, got {}", reader.0.index.len());
+            // Every block has ZoneMap up to col 63 (and never >= 64).
+            for zm in &reader.0.zonemaps {
+                assert!(!zm.has_non_pure_row);
+                assert_eq!(zm.null_counts.len(), 64);
+                assert!(zm.cols.iter().any(|(ci, _)| *ci == 50), "ZoneMap must include col 50");
+                assert!(zm.cols.iter().any(|(ci, _)| *ci == 51), "ZoneMap must include col 51");
+                assert!(zm.cols.iter().any(|(ci, _)| *ci == 63), "ZoneMap must include col 63");
+                assert!(zm.cols.iter().all(|(ci, _)| *ci < 64), "ZoneMap must cap at MAX_ZONEMAP_COLS=64");
+            }
+
+            // Inspect block 0 directly: verify PAX v2 with 100 cols + lazy column decode on projection.
+            let blk0 = reader.0.read_block(&reader.1, &reader.2, &reader.0.index[0]).await.unwrap();
+            let pax0 = blk0.as_pax().expect("100-col block must encode as PAX v2");
+            assert_eq!(pax0.col_count(), 100);
+            let mut mask = vec![false; ncols];
+            for &ci in &[0usize, 30, 63, 99] {
+                mask[ci] = true;
+            }
+            let mask_arc: Arc<[bool]> = Arc::from(mask.clone());
+            let proj = pax0.reconstruct_row_projected(0, Some(&mask_arc)).unwrap();
+            assert!(pax0.is_col_decoded(0) && pax0.is_col_decoded(30) && pax0.is_col_decoded(63) && pax0.is_col_decoded(99));
+            assert!(!pax0.is_col_decoded(1) && !pax0.is_col_decoded(50) && !pax0.is_col_decoded(80), "unprojected cols must stay compressed");
+            let (dec_proj, _) = decode_row_datums(&proj, ncols, Some(&mask_arc)).unwrap();
+            let exp0 = make_wide_row(0, ncols);
+            for &ci in &[0usize, 30, 63, 99] {
+                assert_eq!(dec_proj[ci], exp0[ci], "mismatch at col {ci}");
+            }
+            let full0 = pax0.reconstruct_row(0).unwrap();
+            let (dec_full0, _) = decode_row_datums(&full0, ncols, None).unwrap();
+            assert_eq!(dec_full0, exp0);
+
+            // ZoneMap pruning at col 50 (`10_000 + pk*10` in [10_000, 10_050] => pk 0..=5).
+            let pfx = simpledb_common::codec::encode_table_row_prefix(tid, tbl);
+            let end = simpledb_common::codec::prefix_end(&pfx).unwrap();
+            let skipped = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let zps: Arc<[ZoneMapPred]> = Arc::from([
+                ZoneMapPred::I64Range { col_idx: 50, lo: Some((10_000, true)), hi: Some((10_050, true)) },
+                ZoneMapPred::F64Range { col_idx: 51, lo: Some((100.0, true)), hi: Some((102.5, true)) },
+            ]);
+            let mut cur = reader.clone().into_cursor_range_opts(&pfx, &end, false, Some(zps), Some(skipped.clone()));
+            let mut matched_pks = Vec::new();
+            cur.visit_single_visible_seek(200, &end, |_uk, ev, _ts, _| {
+                if let Ev::Put(vb) = ev {
+                    let (r, _) = decode_row_datums(vb, ncols, None).unwrap();
+                    if let (Datum::Int64(pk), Datum::Int64(c50)) = (&r[0], &r[50])
+                        && (10_000..=10_050).contains(c50)
+                    {
+                        matched_pks.push(*pk);
+                    }
+                }
+                Ok(crate::VisitAction::Continue)
+            }).await.unwrap();
+            assert_eq!(matched_pks, vec![0, 1, 2, 3, 4, 5]);
+            assert!(
+                skipped.load(std::sync::atomic::Ordering::Relaxed) >= 2,
+                "ZoneMap at col 50/51 must skip non-matching blocks"
+            );
+        }
+
+        // 2. 200-column wide table (Zstd + PAX v2 + MVCC inline rows): verify col 0, 30, 63, 100, 199,
+        //    ASC & DESC projected cursors, and ZoneMap pruning at col 50.
+        {
+            let (tid, tbl, ncols, nrows) = (1u64, 200u32, 200usize, 80i64);
+            let mut builder = SstBuilder::with_options(32 << 10, 10, SstCompression::Zstd(1), true);
+            for pk in 0..nrows {
+                let (ik, ev) = enc_mvcc_inline_row(tid, tbl, pk, 100, &make_wide_row(pk, ncols));
+                builder.add(ik, ev).unwrap();
+            }
+            let built = builder.finish().unwrap();
+            let store = Osc::new(&simpledb_common::config::ObjectStoreConfig::Memory).unwrap();
+            let path = "sst/wide200.sst";
+            store.put(path, built.bytes.clone()).await.unwrap();
+            let meta = mk_meta("wide200", path, &built);
+            let cache = Tc::new(16 << 20, None);
+            let reader = SstReader::open(store.clone(), cache.clone(), &meta, 1024).await.unwrap();
+
+            assert!(reader.0.index.len() >= 3, "expected >= 3 blocks for 200-col table, got {}", reader.0.index.len());
+            let blk0 = reader.0.read_block(&reader.1, &reader.2, &reader.0.index[0]).await.unwrap();
+            let pax0 = blk0.as_pax().expect("200-col MVCC block must encode as PAX v2");
+            assert_eq!(pax0.col_count(), 200);
+
+            let check_cols = [0usize, 30, 63, 100, 199];
+            let mut mask = vec![false; ncols];
+            for &ci in &check_cols {
+                mask[ci] = true;
+            }
+            let mask_arc: Arc<[bool]> = Arc::from(mask);
+            let proj_mvcc = pax0.reconstruct_row_projected(3, Some(&mask_arc)).unwrap();
+            assert!(!pax0.is_col_decoded(10) && !pax0.is_col_decoded(64) && !pax0.is_col_decoded(150));
+            let mw = MvccWrite::decode(&proj_mvcc).unwrap();
+            let MvccWriteKind::PutInline(raw_proj) = mw.kind else { panic!("expected PutInline"); };
+            let (dec3, _) = decode_row_datums(&raw_proj, ncols, Some(&mask_arc)).unwrap();
+            let exp3 = make_wide_row(3, ncols);
+            for &ci in &check_cols {
+                assert_eq!(dec3[ci], exp3[ci], "200-col mismatch at col {ci}");
+            }
+
+            // Full ASC vs DESC projected scan parity on 200-col SST.
+            let pfx = simpledb_common::codec::encode_mvcc_write_subtag_prefix(tid, tbl, simpledb_common::codec::MVCC_SUBTAG_ROW);
+            let end = simpledb_common::codec::prefix_end(&pfx).unwrap();
+            let r_asc = SstReader::open(store.clone(), cache.clone(), &meta, 1024).await.unwrap();
+            let mut cur = r_asc.into_cursor_range_opts(&pfx, &end, false, None, None).with_col_mask(Some(mask_arc.clone()));
+            let mut asc_rows = Vec::new();
+            cur.visit_single_visible_seek(200, &end, |_uk, ev, _ts, _| {
+                if let Ev::Put(vb) = ev
+                    && let MvccWriteKind::PutInline(rr) = MvccWrite::decode(vb)?.kind
+                {
+                    let (r, _) = decode_row_datums(&rr, ncols, Some(&mask_arc)).unwrap();
+                    asc_rows.push(check_cols.iter().map(|&c| r[c].clone()).collect::<Vec<_>>());
+                }
+                Ok(crate::VisitAction::Continue)
+            }).await.unwrap();
+            assert_eq!(asc_rows.len(), nrows as usize);
+            for pk in 0..nrows {
+                let exp = make_wide_row(pk, ncols);
+                let exp_sel: Vec<Datum> = check_cols.iter().map(|&c| exp[c].clone()).collect();
+                assert_eq!(asc_rows[pk as usize], exp_sel);
+            }
+
+            let r_desc = SstReader::open(store.clone(), cache.clone(), &meta, 1024).await.unwrap();
+            let mut rcur = r_desc.into_cursor_range_rev(&pfx, &end, 200).with_col_mask(Some(mask_arc.clone()));
+            let mut desc_rows = Vec::new();
+            while let Some((_uk, _ts, ev)) = rcur.prev_visible(None).await.unwrap() {
+                if let Ev::Put(vb) = ev
+                    && let MvccWriteKind::PutInline(rr) = MvccWrite::decode(&vb).unwrap().kind
+                {
+                    let (r, _) = decode_row_datums(&rr, ncols, Some(&mask_arc)).unwrap();
+                    desc_rows.push(check_cols.iter().map(|&c| r[c].clone()).collect::<Vec<_>>());
+                }
+            }
+            asc_rows.reverse();
+            assert_eq!(desc_rows, asc_rows);
+
+            // ZoneMap pruning at col 50 on 200-col SST skips non-matching blocks.
+            let skipped = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let zps: Arc<[ZoneMapPred]> = Arc::from([ZoneMapPred::I64Range {
+                col_idx: 50,
+                lo: Some((10_750, true)),
+                hi: Some((10_790, true)),
+            }]);
+            let r_zm = SstReader::open(store.clone(), cache.clone(), &meta, 1024).await.unwrap();
+            let mut zcur = r_zm.into_cursor_range_opts(&pfx, &end, false, Some(zps), Some(skipped.clone()));
+            let mut tail_pks = Vec::new();
+            zcur.visit_single_visible_seek(200, &end, |_uk, ev, _ts, _| {
+                if let Ev::Put(vb) = ev
+                    && let MvccWriteKind::PutInline(rr) = MvccWrite::decode(vb)?.kind
+                {
+                    let (r, _) = decode_row_datums(&rr, ncols, None).unwrap();
+                    if let (Datum::Int64(pk), Datum::Int64(c50)) = (&r[0], &r[50])
+                        && (10_750..=10_790).contains(c50)
+                    {
+                        tail_pks.push(*pk);
+                    }
+                }
+                Ok(crate::VisitAction::Continue)
+            }).await.unwrap();
+            assert_eq!(tail_pks, vec![75, 76, 77, 78, 79]);
+            assert!(skipped.load(std::sync::atomic::Ordering::Relaxed) >= 2);
+        }
+
+        // 3. Backward compatibility with <= 16 and <= 64 column SSTs (including legacy 16-col ZoneMaps).
+        for ncols in [12usize, 64] {
+            let (tid, tbl) = (1u64, ncols as u32);
+            let mut builder = SstBuilder::with_options(4096, 10, SstCompression::Lz4, true);
+            for pk in 0..32i64 {
+                let rk = encode_row_key(tid, tbl, &[Datum::Int64(pk)]);
+                let raw = encode_row_inline_datums(&make_wide_row(pk, ncols));
+                builder.add(encode_mvcc_key(&rk, 100), Ev::Put(raw)).unwrap();
+            }
+            let built = builder.finish().unwrap();
+            let store = Osc::new(&simpledb_common::config::ObjectStoreConfig::Memory).unwrap();
+            let path = format!("sst/compat_{ncols}.sst");
+            store.put(&path, built.bytes.clone()).await.unwrap();
+            let meta = mk_meta(&format!("compat_{ncols}"), &path, &built);
+            let cache = Tc::new(4 << 20, None);
+            let reader = SstReader::open(store, cache, &meta, 1024).await.unwrap();
+            let blk0 = reader.0.read_block(&reader.1, &reader.2, &reader.0.index[0]).await.unwrap();
+            let pax0 = blk0.as_pax().expect("compat block must decode as PAX v2");
+            assert_eq!(pax0.col_count(), ncols);
+            let full = pax0.reconstruct_row(0).unwrap();
+            let (dec, _) = decode_row_datums(&full, ncols, None).unwrap();
+            assert_eq!(dec, make_wide_row(0, ncols));
+        }
     }
 }

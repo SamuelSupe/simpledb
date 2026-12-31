@@ -23,8 +23,12 @@ struct StrLane {
     spans: Vec<(u32, u32)>,
     valid: Vec<u8>,
 }
+const MAX_SELECTION_PROJ_COLS: usize = 64;
+const MAX_SELECTION_NEEDED_COLS: usize = 128;
+
 enum Lane {
     Number(Numbers),
+    Float64 { values: Vec<f64>, valid: Vec<u8> },
     Decimal(Vec<Option<rust_decimal::Decimal>>),
     Bool(Vec<Option<bool>>),
     Text(StrLane),
@@ -53,6 +57,10 @@ impl Lane {
                 valid: Vec::with_capacity(N),
                 kind: NumKind::Timestamp,
             })),
+            DataType::Float | DataType::Double => Some(Self::Float64 {
+                values: Vec::with_capacity(N),
+                valid: Vec::with_capacity(N),
+            }),
             DataType::Decimal { .. } => Some(Self::Decimal(Vec::with_capacity(N))),
             DataType::Boolean => Some(Self::Bool(Vec::with_capacity(N))),
             DataType::Varchar(_) | DataType::Text => Some(Self::Text(StrLane {
@@ -76,6 +84,17 @@ impl Lane {
                 c.values.push(n);
                 c.valid.push(u8::from(tag != tags::NULL));
             }
+            Self::Float64 { values, valid } => match tag {
+                tags::NULL => {
+                    values.push(0.0);
+                    valid.push(0);
+                }
+                tags::FLOAT64 if b.len() == 8 => {
+                    values.push(f64::from_le_bytes(b.try_into().unwrap()));
+                    valid.push(1);
+                }
+                _ => return false,
+            },
             Self::Decimal(v) => match tag {
                 tags::NULL => v.push(None),
                 tags::DECIMAL if b.len() == 16 && b[0] == 0 && b[1] == 0 && b[2] <= 28 && (b[3] & 0x7f) == 0 => {
@@ -113,6 +132,10 @@ impl Lane {
                 c.values.truncate(n);
                 c.valid.truncate(n)
             }
+            Self::Float64 { values, valid } => {
+                values.truncate(n);
+                valid.truncate(n);
+            }
             Self::Decimal(v) => v.truncate(n),
             Self::Bool(v) => v.truncate(n),
             Self::Text(s) => {
@@ -138,6 +161,13 @@ impl Lane {
                 NumKind::Date => Datum::Date(c.values[i] as i32),
                 NumKind::Timestamp => Datum::Timestamp(c.values[i]),
             },
+            Self::Float64 { values, valid } => {
+                if valid[i] == 0 {
+                    Datum::Null
+                } else {
+                    Datum::Float64(values[i])
+                }
+            }
             Self::Decimal(v) => v[i].map_or(Datum::Null, Datum::Decimal),
             Self::Bool(v) => v[i].map_or(Datum::Null, Datum::Bool),
             Self::Text(s) => {
@@ -227,7 +257,7 @@ impl Selection {
         if !crate::qos::batch_pipeline_enabled()
             || compiled.has_virt
             || !spec.runtime_filters.is_empty()
-            || spec.columns.len() > 12
+            || spec.columns.len() > MAX_SELECTION_PROJ_COLS
         {
             return None;
         }
@@ -253,7 +283,7 @@ impl Selection {
             needed[col] = true;
         }
         let cols = needed.iter().filter(|x| **x).count();
-        if cols == 0 || cols > 16 {
+        if cols == 0 || cols > MAX_SELECTION_NEEDED_COLS {
             return None;
         }
         let bytes = (cols * (N * 24 + 128) + N + schema.columns.len() * 16) as u64;
@@ -338,6 +368,9 @@ impl Selection {
                     push_fixed!(col, 4, { c.values.push(0); c.valid.push(0); }, |s: &[u8]| { c.values.push(i32::from_le_bytes(s.try_into().unwrap()) as i64); c.valid.push(1); }),
                 (Lane::Number(c), PaxColKind::Timestamp) if c.kind == NumKind::Timestamp =>
                     push_fixed!(col, 8, { c.values.push(0); c.valid.push(0); }, |s: &[u8]| { c.values.push(i64::from_le_bytes(s.try_into().unwrap())); c.valid.push(1); }),
+                (Lane::Float64 { values, valid }, PaxColKind::AllNull) => { values.push(0.0); valid.push(0); true }
+                (Lane::Float64 { values, valid }, PaxColKind::F64) =>
+                    push_fixed!(col, 8, { values.push(0.0); valid.push(0); }, |s: &[u8]| { values.push(f64::from_le_bytes(s.try_into().unwrap())); valid.push(1); }),
                 (Lane::Decimal(v), PaxColKind::AllNull) => { v.push(None); true }
                 (Lane::Decimal(v), PaxColKind::Decimal16) => match pax.fixed_col_raw(col) {
                     Some((_, bm, _data)) if bm.is_some_and(|b| (b[ri >> 3] & (1u8 << (ri & 7))) == 0) => {
@@ -502,5 +535,99 @@ mod tests {
                 vec![Datum::String("b".into()), Datum::Date(-1)]
             ]
         );
+    }
+
+    #[test]
+    fn selection_plans_and_executes_wide_80_col_table_with_float64() {
+        use simpledb_catalog::{ColumnDef, TableSchema};
+        use simpledb_common::Collation;
+        let columns: Vec<ColumnDef> = (0..80)
+            .map(|i| {
+                let dt = match i % 5 {
+                    0 => DataType::BigInt,
+                    1 => DataType::Double,
+                    2 => DataType::Decimal { precision: 10, scale: 2 },
+                    3 => DataType::Date,
+                    _ => DataType::Varchar(Some(32)),
+                };
+                ColumnDef {
+                    col_id: (i + 1) as u16,
+                    name: format!("c{i}"),
+                    data_type: dt,
+                    declared_type: None,
+                    nullable: i != 0,
+                    default_expr_sql: None,
+                    on_update_precision: None,
+                    auto_increment: false,
+                    generated: None,
+                    collation: Collation::Utf8mb4Bin,
+                    comment: None,
+                }
+            })
+            .collect();
+        let schema = TableSchema {
+            default_collation: Collation::Utf8mb4Bin,
+            table_id: 9,
+            db_id: 1,
+            name: "wide80".into(),
+            columns,
+            primary_key: vec!["c0".into()],
+            has_implicit_rowid: false,
+            indexes: vec![],
+            foreign_keys: vec![],
+            check_constraints: vec![],
+            has_inbound_fks: false,
+            has_triggers: false,
+            next_col_id: 81,
+            next_index_id: 1,
+            blob_inline_threshold_bytes: 4096,
+            partition: None,
+            schema_version: 1,
+            partition_group: None,
+            comment: None,
+            created_at_unix: 0,
+        };
+        // Project 48 columns (previously capped at 12!) across cols 0..80 including Double & BigInt.
+        let proj_cols: Vec<usize> = (0..48).map(|i| (i * 80) / 48).collect();
+        let spec = CellScanSpec {
+            alias: "wide80".into(),
+            columns: proj_cols.clone(),
+            filters: vec!["c50 >= 100 AND c0 < c50".into()],
+            access: CellAccess::Full,
+            runtime_filters: vec![],
+        };
+        let compiled = CompiledCellScan::compile(&schema, &spec).unwrap();
+        let mut budget = CellBudget::default();
+        let (mut sel, charged) = Selection::plan(&schema, &spec, &compiled, &mut budget)
+            .expect("Selection::plan must accept 48 projected cols on 80-col wide table");
+        assert!(charged > 0);
+        let profile = QueryProfileCounters::default();
+        for r in 0..10i64 {
+            let row: Vec<Datum> = (0..80)
+                .map(|ci| match ci % 5 {
+                    0 => Datum::Int64(if ci == 50 { 95 + r * 2 } else { r + ci as i64 }),
+                    1 => if r == 5 && ci == 1 { Datum::Null } else { Datum::Float64(r as f64 + ci as f64 * 0.5) },
+                    2 => Datum::Decimal(rust_decimal::Decimal::new(r * 100 + ci as i64, 2)),
+                    3 => Datum::Date(19_000 + r as i32),
+                    _ => Datum::String(format!("v{ci}_{r}")),
+                })
+                .collect();
+            let raw = encode_row_inline_datums(&row);
+            let _ = sel.add(&raw, compiled.compiled.raw_preds()).unwrap();
+        }
+        let mut out = Vec::new();
+        sel.drain(&profile, &mut budget, &mut |row, _| {
+            out.push(row);
+            Ok(true)
+        })
+        .unwrap();
+        // Rows with c50 = 95 + r*2 >= 100 are r = 3..=9 (7 rows).
+        assert_eq!(out.len(), 7);
+        assert_eq!(out[0].len(), 48);
+        // Check r = 5 has NULL in projected col 1 (Float64 lane).
+        let pos_c1 = proj_cols.iter().position(|&c| c == 1).unwrap();
+        assert_eq!(out[2][pos_c1], Datum::Null);
+        assert_eq!(out[0][pos_c1], Datum::Float64(3.5));
+        budget.release_mem(charged);
     }
 }

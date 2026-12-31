@@ -445,7 +445,7 @@ impl<'a> QEnv<'a> {
             let mut worker = crate::vec_batch::VecAggWorker::new(&vec_prog, &schema, &plan);
             let scan_res: Res<crate::partial_agg::PartialAggBatch> = async {
                 if sk < ek {
-                    let zps = crate::vec_batch::raw_preds_to_zone_preds(&vec_prog.raw_preds.preds);
+                    let zps = vec_prog.zone_preds();
                     let approx = self.0.engine.approx_range_entries(&sk, &ek);
                     let zm_cnt = Arc::new(std::sync::atomic::AtomicU64::new(0));
                     let scan_opts = simpledb_storage::ScanOpts {

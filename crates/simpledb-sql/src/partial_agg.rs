@@ -679,6 +679,7 @@ fns! {
                 let n_workers = workers.min(morsels.len());
                 let morsels = Arc::new(morsels);
                 let cursor = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let div0_warns = Arc::new(std::sync::atomic::AtomicU64::new(0));
                 let mut handles = Vec::with_capacity(n_workers);
                 let mut cancel = crate::cell_task::scheduler::CancelWorkers(Vec::with_capacity(n_workers));
                 for _ in 0..n_workers {
@@ -688,11 +689,12 @@ fns! {
                     let vp = vec_prog.clone();
                     let ms = morsels.clone();
                     let cur = cursor.clone();
+                    let dw = div0_warns.clone();
                     let wb = budget.fork_worker(n_workers);
                     let h = tokio::spawn(async move {
                         let mut guard = crate::cell_task::scheduler::ReleaseBudgetOnDrop(Some(wb));
                         let batch = exec_partial_agg_morsels(
-                            &eng, &sch, tid, &pl, read_ts, &ms, &cur, vp.as_deref(), guard.0.as_mut().unwrap(),
+                            &eng, &sch, tid, &pl, read_ts, &ms, &cur, vp.as_deref(), Some(dw.as_ref()), guard.0.as_mut().unwrap(),
                         )
                         .await?;
                         Ok::<_, DbError>((batch, guard.0.take().unwrap()))
@@ -712,6 +714,10 @@ fns! {
                     DbError::Internal,
                 )
                 .await?;
+                let warns = div0_warns.load(std::sync::atomic::Ordering::Relaxed);
+                for _ in 0..warns.min(1024) {
+                    crate::session::push_warning(SqlWarning::warning(1365, "Division by 0"));
+                }
                 return crate::vec_batch::merge_worker_batches_releasing(schema, plan, worker_batches, &mut budget);
             }
 
@@ -834,11 +840,12 @@ async fn try_run_vec_agg_morsels(
     check_locks: bool,
     bypass_cache: bool,
     prog: &crate::vec_batch::VecAggProgram,
+    div0_warns: Option<&std::sync::atomic::AtomicU64>,
     budget: &mut CellBudget,
 ) -> DbResult<Result<PartialAggBatch, Vec<usize>>> {
     let perc = PercolatorStorage::new(engine.clone());
     let zm_counter = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let zps = crate::vec_batch::raw_preds_to_zone_preds(&prog.raw_preds.preds);
+    let zps = prog.zone_preds();
     let scan_opts = simpledb_storage::ScanOpts {
         bypass_cache,
         zone_preds: (!zps.is_empty()).then(|| Arc::from(zps)),
@@ -874,7 +881,7 @@ async fn try_run_vec_agg_morsels(
         }
     }
     if !overflowed {
-        match worker.finish(&mut vb) {
+        match worker.finish_collecting_warnings(&mut vb, div0_warns) {
             Ok(batch) => {
                 if let Some(prof) = budget.profile() {
                     let skp = zm_counter.swap(0, std::sync::atomic::Ordering::Relaxed);
@@ -904,11 +911,12 @@ async fn exec_partial_agg_morsels(
     morsels: &[(Bytes, Bytes)],
     cursor: &std::sync::atomic::AtomicUsize,
     vec_prog: Option<&crate::vec_batch::VecAggProgram>,
+    div0_warns: Option<&std::sync::atomic::AtomicU64>,
     budget: &mut CellBudget,
 ) -> DbResult<PartialAggBatch> {
     let mut replay = Vec::new();
     if let Some(prog) = vec_prog {
-        match try_run_vec_agg_morsels(engine, schema, tid, plan, read_ts, morsels, Some(cursor), false, true, prog, budget).await? {
+        match try_run_vec_agg_morsels(engine, schema, tid, plan, read_ts, morsels, Some(cursor), false, true, prog, div0_warns, budget).await? {
             Ok(batch) => return Ok(batch),
             Err(claimed) => replay = claimed,
         }
@@ -949,7 +957,7 @@ async fn exec_partial_agg_subrange(
     if let Some(prog) = vec_prog {
         let single = [(Bytes::copy_from_slice(sk), Bytes::copy_from_slice(ek))];
         if let Ok(batch) = try_run_vec_agg_morsels(
-            engine, schema, tid, plan, read_ts, &single, None, check_locks, approx_entries >= 32_768, prog, budget,
+            engine, schema, tid, plan, read_ts, &single, None, check_locks, approx_entries >= 32_768, prog, None, budget,
         ).await? {
             return Ok(batch);
         }
