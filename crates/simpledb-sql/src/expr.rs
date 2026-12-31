@@ -1847,8 +1847,7 @@ pub fn eval_binary_datum(lv: &Datum, op: &BinaryOperator, rv: &Datum, eff_col: C
             let bd = |d: &D| d.as_big_decimal().ok_or_else(|| typ("DIV expects numeric operand")); let (a, b) = (bd(lv)?, bd(rv)?);
             chk_wdec(&a, "DIV")?; chk_wdec(&b, "DIV")?;
             if b == 0 {
-                crate::session::push_warning(SqlWarning::warning(1365, "Division by 0"));
-                return Ok(D::Null);
+                return handle_div_by_zero();
             }
             ret_if!(a == 0 => Ok(D::Int64(0)));
             let id = |x: &BigDecimal| x.digits() as i128 - i128::from(x.fractional_digit_count()); let est = id(&a) - id(&b);
@@ -1967,11 +1966,71 @@ macro_rules! chk_arith {
         }
     }};
 }
+fn handle_div_by_zero() -> DbResult<Datum> {
+    if crate::session::error_for_division_by_zero_active() {
+        return Err(DbError::DivisionByZero);
+    }
+    crate::session::push_warning(SqlWarning::warning(1365, "Division by 0"));
+    Ok(D::Null)
+}
+
+#[inline]
+fn div_result_scale(dividend_scale: u32) -> u32 {
+    let inc = u32::from(crate::session::div_precision_increment().min(30));
+    dividend_scale.saturating_add(inc).min(30)
+}
+
+/// Fast 96-bit `Decimal` exact division rounded half-away-from-zero to `scale` (`0..=28`).
+/// Returns `None` whenever `scale > 28`, 96-bit precision truncates prematurely, an uncertain
+/// midpoint requires arbitrary precision, or rescaling to `scale` overflows 96 bits.
+fn try_exact_div_decimal(da: Decimal, db: Decimal, scale: u32) -> Option<Decimal> {
+    if scale > 28 {
+        return None;
+    }
+    if da.is_zero() {
+        return Decimal::try_from_i128_with_scale(0, scale).ok();
+    }
+    let q = da.checked_div(db)?;
+    let q_scale = q.scale();
+    if q_scale <= scale {
+        if q.checked_mul(db) != Some(da) {
+            return None;
+        }
+        if q_scale == scale {
+            return Some(q);
+        }
+        let mul = 10i128.checked_pow(scale - q_scale)?;
+        let mant = q.mantissa().checked_mul(mul)?;
+        return Decimal::try_from_i128_with_scale(mant, scale).ok();
+    }
+    // q_scale > scale => scale < q_scale <= 28 => scale + 1 <= 28.
+    let trunc = q.round_dp_with_strategy(scale, RoundingStrategy::ToZero);
+    let tail = (q - trunc).abs();
+    let half = Decimal::new(5, scale + 1);
+    if tail == half && q.checked_mul(db) != Some(da) {
+        return None;
+    }
+    let mut rounded = q.round_dp_with_strategy(scale, RoundingStrategy::MidpointAwayFromZero);
+    if rounded.is_zero() {
+        rounded.set_sign_positive(true);
+    }
+    if rounded.scale() == scale {
+        return Some(rounded);
+    }
+    if rounded.scale() < scale {
+        let mul = 10i128.checked_pow(scale - rounded.scale())?;
+        let mant = rounded.mantissa().checked_mul(mul)?;
+        return Decimal::try_from_i128_with_scale(mant, scale).ok();
+    }
+    rounded.rescale(scale);
+    if rounded.is_zero() {
+        rounded.set_sign_positive(true);
+    }
+    (rounded.scale() == scale).then_some(rounded)
+}
+
 pub fn eval_arithmetic(lv: &Datum, op: &BinaryOperator, rv: &Datum) -> DbResult<Datum> {
-    let div0 = || -> DbResult<Datum> {
-        crate::session::push_warning(SqlWarning::warning(1365, "Division by 0"));
-        Ok(D::Null)
-    };
+    let div0 = handle_div_by_zero;
     let as_f = |d: &D| { d.as_f64().ok_or_else(|| typ(format!("non-numeric operand {d:?}"))) }; let fop = |a: f64, b: f64| {
         m! { op => BO::Plus => Ok(D::Float64(a + b)), BO::Minus => Ok(D::Float64(a - b)),
             BO::Multiply => Ok(D::Float64(a * b)), BO::Divide if b != 0.0 => Ok(D::Float64(a / b)), BO::Modulo if b != 0.0 => Ok(D::Float64(a % b)),
@@ -1983,14 +2042,14 @@ pub fn eval_arithmetic(lv: &Datum, op: &BinaryOperator, rv: &Datum) -> DbResult<
                 return Ok(D::Int64(0));
             }
             chk_arith!(a, *b, op, Int64, "BIGINT", {
+                let scale = div_result_scale(0);
                 let da = Decimal::from(*a);
                 let db = Decimal::from(*b);
-                if let Some(q) = da.checked_div(db) {
-                    let mut rounded = q.round_dp_with_strategy(4, RoundingStrategy::MidpointAwayFromZero);
-                    rounded.rescale(4);
+                if let Some(rounded) = try_exact_div_decimal(da, db, scale) {
                     Ok(D::Decimal(rounded))
                 } else {
-                    let q = (BigDecimal::from(*a) / BigDecimal::from(*b)).with_scale_round(4, RM::HalfUp);
+                    let q = (BigDecimal::from(*a) / BigDecimal::from(*b))
+                        .with_scale_round(i64::from(scale), RM::HalfUp);
                     Ok(D::exact_decimal(q))
                 }
             })
@@ -2018,19 +2077,41 @@ pub fn eval_arithmetic(lv: &Datum, op: &BinaryOperator, rv: &Datum) -> DbResult<
             let bd = |d: &D| d.as_big_decimal().ok_or_else(|| typ("numeric operand required")); let (a, b) = (bd(lv)?, bd(rv)?);
             chk_wdec(&a, "DECIMAL")?; chk_wdec(&b, "DECIMAL")?;
             let (fa, fb) = (a.fractional_digit_count(), b.fractional_digit_count()); ret_if!(b == 0 && is_dm => div0());
+            if matches!(op, BO::Divide) {
+                let s1 = u32::try_from(fa.max(0)).unwrap_or(30);
+                let scale = div_result_scale(s1);
+                let out = (a / b).with_scale_round(i64::from(scale), RM::HalfUp);
+                let ov = out.digits() > MAX_W || out.fractional_digit_count().unsigned_abs() > MAX_W;
+                ret_if!(ov => Err(oor("DECIMAL precision limit exceeded")));
+                return Ok(D::exact_decimal(out));
+            }
             let mul_ov = a.digits().saturating_add(b.digits()) > MAX_W || (i128::from(fa) + i128::from(fb)).unsigned_abs() > u128::from(MAX_W);
             ret_if!(matches!(op, BO::Multiply) && mul_ov => Err(oor("DECIMAL multiplication precision limit exceeded")));
             ret_if!(matches!(op, BO::Plus | BO::Minus | BO::Modulo) && fa.abs_diff(fb) > MAX_W => Err(oor("DECIMAL scale limit exceeded")));
             let out = m! { op => BO::Plus => a + b, BO::Minus => a - b, BO::Multiply => a * b,
-                BO::Divide => (a / b).round(38).normalized(), BO::Modulo => a % b, _ => return Err(unsup(op.to_string())),
+                BO::Modulo => a % b, _ => return Err(unsup(op.to_string())),
             }; let ov = out.digits() > MAX_W || out.fractional_digit_count().unsigned_abs() > MAX_W;
             ret_if!(ov => Err(oor("DECIMAL precision limit exceeded"))); Ok(D::exact_decimal(out))
         }, (D::Decimal(_), _) | (_, D::Decimal(_)) => {
             let dec = |d: &D| d.as_decimal().ok_or_else(|| typ("non-numeric operand")); let (a, b) = (dec(lv)?, dec(rv)?);
             ret_if!(b.is_zero() && is_dm => div0());
+            if matches!(op, BO::Divide) {
+                let scale = div_result_scale(a.scale());
+                if let Some(rounded) = try_exact_div_decimal(a, b, scale) {
+                    return Ok(D::Decimal(rounded));
+                }
+                const MAX_W: u64 = 100;
+                let bd = |d: &D| d.as_big_decimal().ok_or_else(|| typ("numeric operand required"));
+                let (ba, bb) = (bd(lv)?, bd(rv)?);
+                chk_wdec(&ba, "DECIMAL")?; chk_wdec(&bb, "DECIMAL")?;
+                let q = (ba / bb).with_scale_round(i64::from(scale), RM::HalfUp);
+                let ov = q.digits() > MAX_W || q.fractional_digit_count().unsigned_abs() > MAX_W;
+                ret_if!(ov => Err(oor("DECIMAL precision limit exceeded")));
+                return Ok(D::exact_decimal(q));
+            }
             let fast = match op {
                 BO::Plus => a.checked_add(b), BO::Minus => a.checked_sub(b),
-                BO::Multiply => a.checked_mul(b), BO::Divide => a.checked_div(b), BO::Modulo => a.checked_rem(b),
+                BO::Multiply => a.checked_mul(b), BO::Modulo => a.checked_rem(b),
                 _ => return Err(unsup(op.to_string())),
             };
             if let Some(v) = fast { return Ok(D::Decimal(v)); }
@@ -2044,7 +2125,7 @@ pub fn eval_arithmetic(lv: &Datum, op: &BinaryOperator, rv: &Datum) -> DbResult<
             ret_if!(matches!(op, BO::Multiply) && mul_ov => Err(oor("DECIMAL multiplication precision limit exceeded")));
             ret_if!(matches!(op, BO::Plus | BO::Minus | BO::Modulo) && fa.abs_diff(fb) > MAX_W => Err(oor("DECIMAL scale limit exceeded")));
             let out = m! { op => BO::Plus => ba + bb, BO::Minus => ba - bb, BO::Multiply => ba * bb,
-                BO::Divide => (ba / bb).round(38).normalized(), BO::Modulo => ba % bb, _ => return Err(unsup(op.to_string())),
+                BO::Modulo => ba % bb, _ => return Err(unsup(op.to_string())),
             };
             let norm = if out.fractional_digit_count() < 0 { out.with_scale(0) } else { out };
             let (mant, exp) = norm.as_bigint_and_exponent();
@@ -2445,3 +2526,145 @@ fn eval_eager_function(
 }
 #[path = "mysql_expr.rs"]
 mod mysql;
+
+#[cfg(test)]
+mod div_precision_tests {
+    use super::*;
+    use crate::session::Sessions;
+    use simpledb_common::TenantContext;
+    use std::time::Duration;
+
+    fn mk_sessions() -> Arc<Sessions> {
+        Arc::new(Sessions::new(
+            Arc::default(),
+            crate::qos::TenantMemRegistry::new(),
+        ))
+    }
+
+    #[tokio::test]
+    async fn div_precision_increment_decimal_and_bigdecimal_branches() {
+        let sessions = mk_sessions();
+        let t = TenantContext::default_tenant();
+        let sid = sessions.open(&t).unwrap();
+
+        sessions
+            .run(&t, sid, Duration::from_secs(5), async {
+                // Default inc = 4
+                let r = eval_arithmetic(&D::Int64(1), &BO::Divide, &D::Int64(2))?;
+                assert_eq!(r.to_string_lossy().as_deref(), Some("0.5000"));
+                let r = eval_arithmetic(&D::Int64(1), &BO::Divide, &D::Int64(3))?;
+                assert_eq!(r.to_string_lossy().as_deref(), Some("0.3333"));
+                let r = eval_arithmetic(&D::Int64(2), &BO::Divide, &D::Int64(3))?;
+                assert_eq!(r.to_string_lossy().as_deref(), Some("0.6667"));
+                // Negative zero canonicalization
+                let r = eval_arithmetic(&D::Int64(0), &BO::Divide, &D::Int64(-3))?;
+                assert_eq!(r.to_string_lossy().as_deref(), Some("0.0000"));
+                let r = eval_arithmetic(&D::Int64(-1), &BO::Divide, &D::Int64(1_000_000))?;
+                assert_eq!(r.to_string_lossy().as_deref(), Some("0.0000"));
+
+                // MySQL manual example: 5.05 / 0.014 -> scale 2 + 4 = 6 -> 360.714286
+                let r = eval_arithmetic(
+                    &D::Decimal("5.05".parse().unwrap()),
+                    &BO::Divide,
+                    &D::Decimal("0.014".parse().unwrap()),
+                )?;
+                assert_eq!(r.to_string_lossy().as_deref(), Some("360.714286"));
+
+                // UInt64 / UInt64 honors div_precision_increment = 4
+                let r = eval_arithmetic(&D::UInt64(1), &BO::Divide, &D::UInt64(3))?;
+                assert_eq!(r.to_string_lossy().as_deref(), Some("0.3333"));
+
+                // inc = 0: half-away-from-zero for both positive and negative
+                crate::session::set_div_precision_increment(0)?;
+                assert_eq!(
+                    eval_arithmetic(&D::Int64(1), &BO::Divide, &D::Int64(2))?
+                        .to_string_lossy()
+                        .as_deref(),
+                    Some("1")
+                );
+                assert_eq!(
+                    eval_arithmetic(&D::Int64(-1), &BO::Divide, &D::Int64(2))?
+                        .to_string_lossy()
+                        .as_deref(),
+                    Some("-1")
+                );
+                assert_eq!(
+                    eval_arithmetic(&D::UInt64(1), &BO::Divide, &D::UInt64(2))?
+                        .to_string_lossy()
+                        .as_deref(),
+                    Some("1")
+                );
+
+                // inc = 2: Int64, Decimal, UInt64
+                crate::session::set_div_precision_increment(2)?;
+                assert_eq!(
+                    eval_arithmetic(&D::Int64(1), &BO::Divide, &D::Int64(3))?
+                        .to_string_lossy()
+                        .as_deref(),
+                    Some("0.33")
+                );
+                assert_eq!(
+                    eval_arithmetic(
+                        &D::Decimal("1.00".parse().unwrap()),
+                        &BO::Divide,
+                        &D::Int64(3),
+                    )?
+                    .to_string_lossy()
+                    .as_deref(),
+                    Some("0.3333")
+                );
+                assert_eq!(
+                    eval_arithmetic(&D::UInt64(2), &BO::Divide, &D::UInt64(3))?
+                        .to_string_lossy()
+                        .as_deref(),
+                    Some("0.67")
+                );
+
+                // BigDecimal fallback when 96-bit Decimal overflows precision: 10^18 / 3 at inc=15 (33 digits)
+                crate::session::set_div_precision_increment(15)?;
+                let r_big = eval_arithmetic(
+                    &D::Int64(1_000_000_000_000_000_000),
+                    &BO::Divide,
+                    &D::Int64(3),
+                )?;
+                assert_eq!(
+                    r_big.to_string_lossy().as_deref(),
+                    Some("333333333333333333.333333333333333")
+                );
+
+                // Scale = 28 exact HalfUp vs banker's rounding midpoint check:
+                // 1 / (2 * 10^28) = 0.000...05 -> must round HalfUp to 0.000...01
+                crate::session::set_div_precision_increment(28)?;
+                let two_e28: Decimal = "20000000000000000000000000000".parse().unwrap();
+                let r_half = eval_arithmetic(&D::Decimal(Decimal::ONE), &BO::Divide, &D::Decimal(two_e28))?;
+                assert_eq!(
+                    r_half.to_string_lossy().as_deref(),
+                    Some("0.0000000000000000000000000001")
+                );
+
+                // Scale = 30 (exceeds 96-bit Decimal's 28dp cap -> WideDecimal) and clamp <= 30
+                crate::session::set_div_precision_increment(30)?;
+                let r30 = eval_arithmetic(&D::Int64(1), &BO::Divide, &D::Int64(3))?;
+                assert_eq!(
+                    r30.to_string_lossy().as_deref(),
+                    Some("0.333333333333333333333333333333")
+                );
+                let r30_clamped = eval_arithmetic(
+                    &D::Decimal("1.00".parse().unwrap()),
+                    &BO::Divide,
+                    &D::Int64(3),
+                )?;
+                assert_eq!(
+                    r30_clamped.to_string_lossy().as_deref(),
+                    Some("0.333333333333333333333333333333")
+                );
+
+                // Float64 stays Float64
+                let rf = eval_arithmetic(&D::Float64(1.0), &BO::Divide, &D::Int64(2))?;
+                assert_eq!(rf, D::Float64(0.5));
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+}

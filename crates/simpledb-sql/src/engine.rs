@@ -54,6 +54,7 @@ pub struct IdemEnvelope<T = serde_json::Value> {
     pub script_step: bool,
 }
 const MAX_PREP: usize = 256;
+const BATCH_TX_PK_PREFETCH_MAX: usize = 64;
 const SINGLE_ERR: &str = "this operation requires a single SQL statement";
 type Sk = StatementKind;
 type OutIdem = Option<(String, Box<dyn FnOnce(&ExecutionOutput) -> bytes::Bytes + Send>)>;
@@ -156,6 +157,21 @@ helpers! {
     fn remaining_time(dl: Instant) -> DbResult<Duration> => Some(dl.saturating_duration_since(Instant::now()))
             .filter(|r| !r.is_zero()).ok_or_else(to_err);
     fn is_table_lock(p: &CachedPlan) -> bool => matches!(p.0.statements.as_slice(), [St::LockTables { .. } | St::UnlockTables]);
+    fn is_strict_dml_write_stmt(stmt: Option<&St>, dml_ignore: bool) -> bool => {
+        if dml_ignore {
+            return false;
+        }
+        match stmt {
+            Some(St::Insert(ins)) => !ins.ignore,
+            Some(St::Update(_)) => true,
+            Some(St::Query(q)) => match q.body.as_ref() {
+                sqlparser::ast::SetExpr::Insert(St::Insert(ins)) => !ins.ignore,
+                sqlparser::ast::SetExpr::Update(_) => true,
+                _ => false,
+            },
+            _ => false,
+        }
+    };
     fn out_mem_bytes(o: &ExecutionOutput, meta: bool) -> u64 => {
         let rb: u64 = o.rows.iter().map(|r| crate::qos::approx_row_bytes(r)).sum(); ret!(!meta => rb.saturating_add(64));
         let cs = std::mem::size_of::<ColumnMeta>(); let m: usize = o.columns.iter().map(|c| c.name.len() + c.data_type.len() + cs).sum();
@@ -457,6 +473,42 @@ impl SqlEngine {
     @s fn empty_ok() -> ExecutionOutput => ExecutionOutput::empty_ok(self.eng.visible_lsn());
     @s fn begin_eph(t: &TenantContext, iso: IsolationLevel) -> DbResult<EphemeralTxGuard<'_>> =>
         Ok(EphemeralTxGuard::new(&self.txn, self.txn.begin_ephemeral(t, iso, false)?));
+    @s fn collect_batch_tx_prefetch_keys(
+        t: &TenantContext, cur_db: &str, stmts: &[(String, Vec<Datum>)]
+    ) -> Vec<bytes::Bytes> => {
+        if !(2..=BATCH_TX_PK_PREFETCH_MAX).contains(&stmts.len()) {
+            return Vec::new();
+        }
+        let ep = self.eng.tenant_catalog_meta(t.tenant_id).0;
+        let mut pkeys = Vec::with_capacity(stmts.len().min(BATCH_TX_PK_PREFETCH_MAX));
+        for (sql, p_orig) in stmts {
+            if pkeys.len() >= BATCH_TX_PK_PREFETCH_MAX {
+                break;
+            }
+            let normalized = p_orig.is_empty().then(|| normalize_oltp_literals(sql)).flatten();
+            let (eff_sql, eff_p): (&str, &[Datum]) = match &normalized {
+                Some((s, ps)) => (s.as_str(), ps.as_slice()),
+                None => (sql.as_str(), p_orig.as_slice()),
+            };
+            if let Ok(pl) = self.parse_cached(eff_sql)
+                && let Some(tpl) = pl.3.as_ref()
+                && let Some(rk) = ex::fast_write::extract_fast_pk_row_key(
+                    tpl,
+                    t.tenant_id,
+                    ep,
+                    cur_db,
+                    eff_p,
+                )
+            {
+                pkeys.push(rk);
+            }
+        }
+        if pkeys.len() >= 2 && pkeys.len() <= BATCH_TX_PK_PREFETCH_MAX {
+            pkeys
+        } else {
+            Vec::new()
+        }
+    };
     @f async fn with_session_to<T>(
         t: &TenantContext, sid: Option<uuid::Uuid>, to: Duration, f: impl Future<Output = DbResult<T>>
     ) -> DbResult<T> => match sid {
@@ -498,15 +550,29 @@ impl SqlEngine {
         }; let mp = idem.map(|(k, f)| (k, Box::new(move |j: &IndexBuildJob, l: Lsn| f(&mk(j, l))) as _)); let fut = start_online_create_index_with_receipt(
             self.eng.clone(), self.txn.clone(), self.cat.clone(), self.ten.clone(), self.jobs.clone(), self.tmem.counter_for(t.tenant_id), t.clone(),
             eff_db.into_owned(), ci, plan.0.inverted_index_hint, self.cfg.1, async_mode, mp, receipt,
-        ); let (job, lsn) = with_timeout(clamp_to(t, timeout_ms, plan.0.max_execution_time_ms), fut).await?; Ok(mk(&job, lsn))
+        );
+        let fut = async {
+            if let Some(secs) = crate::session::lock_wait_timeout_override_secs() {
+                simpledb_txn::SESSION_LOCK_WAIT_TIMEOUT_MS
+                    .scope(secs.saturating_mul(1000), fut)
+                    .await
+            } else {
+                fut.await
+            }
+        };
+        let (job, lsn) = with_timeout(clamp_to(t, timeout_ms, plan.0.max_execution_time_ms), fut).await?; Ok(mk(&job, lsn))
     }; @f pub async fn describe_prepared_sql(
         tenant: &TenantContext, db: &str, sql: &str, session_id: Option<uuid::Uuid>
     ) -> DbResult<(usize, Vec<ColumnMeta>)> => {
-        crate::describe::describe_prepared_sql_inner(self, tenant, db, sql, session_id, None).await
+        self.describe_prepared_sql_with_tx(tenant, db, sql, session_id, None).await
     }; @f pub async fn describe_prepared_sql_with_tx(
         tenant: &TenantContext, db: &str, sql: &str, session_id: Option<uuid::Uuid>, tx_id: Option<TxId>
     ) -> DbResult<(usize, Vec<ColumnMeta>)> => {
-        crate::describe::describe_prepared_sql_inner(self, tenant, db, sql, session_id, tx_id).await
+        let fut = crate::describe::describe_prepared_sql_inner(self, tenant, db, sql, session_id, tx_id);
+        match session_id {
+            Some(sid) => self.sessions.scope_readonly(tenant, sid, fut).await,
+            None => fut.await,
+        }
     }; @f pub async fn try_execute_stream(
         t: &TenantContext, opts: &QueryRequestOpts, sql: &str, p: &[Datum]
     ) -> DbResult<Option<crate::stream_scan::StreamSelectHandle>> => {
@@ -956,9 +1022,16 @@ impl SqlEngine {
                 None => {
                     if let Some(tpl) = plan.3.as_ref()
                         && let Some(tx_mut) = tx.as_deref_mut()
-                        && let Some(out) = ex::fast_write::execute_fast_write(&ctx, tx_mut, tpl, p).await?
                     {
-                        return Ok(out);
+                        let dml_write = is_strict_dml_write_stmt(plan.0.statements.first(), ctx.dml_ignore);
+                        if let Some(out) = crate::session::scope_dml_write(
+                            dml_write,
+                            ex::fast_write::execute_fast_write(&ctx, tx_mut, tpl, p),
+                        )
+                        .await?
+                        {
+                            return Ok(out);
+                        }
                     }
                     ex::execute_statement(&ctx, tx, plan.0.statements[0].clone(), p).await
                 }
@@ -982,6 +1055,9 @@ impl SqlEngine {
                 if ex { t.check_privilege(db, Some(&name), Privilege::Insert)?; }
             }
             let mut fence = self.begin_eph(t, IsolationLevel::RepeatableRead)?; let lm = self.txn.lock_manager();
+            if let Some(secs) = crate::session::lock_wait_timeout_override_secs() {
+                fence.set_lock_wait_timeout_ms(Some(secs.saturating_mul(1000)));
+            }
             simpledb_catalog::table_locks::REPLACING.scope(true, async {
                 for (name, &mode) in &req {
                     if let Some(s) = self.cat.lock_table_schema(t.tenant_id, db, name, &mut fence, lm, mode == LockMode::Exclusive).await? {
@@ -1164,9 +1240,15 @@ impl SqlEngine {
                     && let Some(tpl) = plan.3.as_ref()
                 {
                     self.check_writable(t)?;
-                    if let Some(out) = ex::fast_write::try_execute_fast_single_write_standalone(
-                        tpl, e, &self.cat, txm, self.auto_analyze(), t, db, p, opts.durability,
-                    ).await? {
+                    let dml_write = is_strict_dml_write_stmt(plan.0.statements.first(), plan.0.dml_ignore);
+                    if let Some(out) = crate::session::scope_dml_write(
+                        dml_write,
+                        ex::fast_write::try_execute_fast_single_write_standalone(
+                            tpl, e, &self.cat, txm, self.auto_analyze(), t, db, p, opts.durability,
+                        ),
+                    )
+                    .await?
+                    {
                         self.record_raw_row_count(t, active_session_id(None), out.rows_affected as i64);
                         return Ok(out);
                     }
@@ -1228,16 +1310,20 @@ impl SqlEngine {
             {
                 self.check_writable(t)?;
                 let rid = opts.tx_receipt_id.as_deref().unwrap_or("");
-                if let Some(out) = Box::pin(ex::fast_write::try_execute_fast_single_write_direct(
-                    tpl,
-                    e,
-                    &self.cat,
-                    t,
-                    db,
-                    p,
-                    rid,
-                    opts.min_lsn.unwrap_or(0),
-                ))
+                let dml_write = is_strict_dml_write_stmt(plan.0.statements.first(), plan.0.dml_ignore);
+                if let Some(out) = crate::session::scope_dml_write(
+                    dml_write,
+                    Box::pin(ex::fast_write::try_execute_fast_single_write_direct(
+                        tpl,
+                        e,
+                        &self.cat,
+                        t,
+                        db,
+                        p,
+                        rid,
+                        opts.min_lsn.unwrap_or(0),
+                    )),
+                )
                 .await?
                 {
                     return Ok(out);
@@ -1318,8 +1404,10 @@ impl SqlEngine {
             }
             if is_table_lock(&plan) {
                 let m = "issue LOCK/UNLOCK TABLES outside an interactive transaction"; ret!(err opts.tx_id.is_some() => E::Unsupported(m.into()));
+                let lock_to = crate::session::lock_wait_timeout_override_secs()
+                    .map_or(to, |secs| to.min(Duration::from_secs(secs)));
                 let f = self.change_table_locks(t, db, &plan.0.statements[0]);
-                return with_timeout_or_cancel(to, Some(&aq), f).await.map_err(|e| match e {
+                return with_timeout_or_cancel(lock_to, Some(&aq), f).await.map_err(|e| match e {
                     E::QueryLimitExceeded(_) => E::LockWaitTimeout,
                     other => other,
                 });
@@ -1388,6 +1476,11 @@ impl SqlEngine {
                     }
                     let remaining = remaining_time(deadline)?;
                     let mut tx = self.begin_eph(t, IsolationLevel::RepeatableRead)?;
+                    if plan.1 == Sk::Ddl
+                        && let Some(secs) = crate::session::lock_wait_timeout_override_secs()
+                    {
+                        tx.set_lock_wait_timeout_ms(Some(secs.saturating_mul(1000)));
+                    }
                     if let Some(ref rid) = opts.tx_receipt_id {
                         tx.set_commit_receipt(rid.clone());
                         if terminal && !plan.0.dml_ignore && matches!(first, Some(St::Insert(_)))
@@ -1471,31 +1564,9 @@ impl SqlEngine {
                 let mut tx = self.begin_eph(t, iso)?;
                 if let Some(ref rid) = receipt_id { tx.set_commit_receipt(rid.clone()); }
                 let (snap, mut cur_db) = (tx.read_ts, db.to_owned());
-                if stmts.len() >= 2 && stmts.len() <= 4 {
-                    let ep = self.eng.tenant_catalog_meta(t.tenant_id).0;
-                    let mut pkeys = Vec::with_capacity(stmts.len());
-                    for (sql, p_orig) in &stmts {
-                        let normalized = p_orig.is_empty().then(|| normalize_oltp_literals(sql)).flatten();
-                        let (eff_sql, eff_p): (&str, &[Datum]) = match &normalized {
-                            Some((s, ps)) => (s.as_str(), ps.as_slice()),
-                            None => (sql.as_str(), p_orig.as_slice()),
-                        };
-                        if let Ok(pl) = self.parse_cached(eff_sql)
-                            && let Some(tpl) = pl.3.as_ref()
-                            && let Some(rk) = ex::fast_write::extract_fast_pk_row_key(
-                                tpl,
-                                t.tenant_id,
-                                ep,
-                                &cur_db,
-                                eff_p,
-                            )
-                        {
-                            pkeys.push(rk);
-                        }
-                    }
-                    if pkeys.len() >= 2 {
-                        let _ = self.eng.prefetch_points(&pkeys, snap).await;
-                    }
+                let pkeys = self.collect_batch_tx_prefetch_keys(t, &cur_db, &stmts);
+                if !pkeys.is_empty() {
+                    let _ = self.eng.prefetch_points(&pkeys, snap).await;
                 }
                 let mut res = Vec::with_capacity(stmts.len());
                 let mut attempt_err = None;
@@ -1815,5 +1886,118 @@ mod literal_norm_tests {
         assert!(normalize_oltp_literals("SELECT id, ROW_NUMBER() OVER () FROM t WHERE k = 1").is_none());
         assert!(normalize_oltp_literals("SELECT id FROM t WHERE k = 1 FETCH FIRST 1 ROWS ONLY").is_none());
         assert!(normalize_oltp_literals("SELECT id INTO @x FROM t WHERE k = 1").is_none());
+    }
+
+    #[tokio::test]
+    async fn batch_tx_pk_prefetch_gate_scales_to_64_and_caps_above_64() {
+        use simpledb_common::config::{ObjectStoreConfig, StorageConfig, TxnConfig};
+        use simpledb_storage::PrimaryStorage;
+
+        let dir = tempfile::tempdir().unwrap();
+        let scfg = StorageConfig {
+            object_store: ObjectStoreConfig::LocalFs {
+                root: dir.path().to_string_lossy().into(),
+            },
+            group_commit_interval_ms: 2,
+            blob_inline_threshold_bytes: 128,
+            ..Default::default()
+        };
+        let storage = PrimaryStorage::open(scfg.clone()).await.unwrap();
+        let tenants = TenantRegistry::new(storage.clone());
+        tenants.bootstrap().await.unwrap();
+        let sql = SqlEngine::new(
+            storage.clone(),
+            TxnManager::new("cell-prefetch", TxnConfig::default(), storage.clone()),
+            CatalogManager::new(storage.clone()),
+            tenants,
+            scfg.blob_inline_threshold_bytes,
+            500,
+        );
+        let t = TenantContext::default_tenant();
+        sql.execute(
+            &t,
+            QueryRequestOpts::default(),
+            "CREATE TABLE kv_pf (id INT PRIMARY KEY, v INT)",
+            &[],
+        )
+        .await
+        .unwrap();
+        // Warm FastWriteTemplate resolved schema cache via one write.
+        sql.execute(
+            &t,
+            QueryRequestOpts::default(),
+            "INSERT INTO kv_pf VALUES (1, 10)",
+            &[],
+        )
+        .await
+        .unwrap();
+        sql.execute(
+            &t,
+            QueryRequestOpts::default(),
+            "UPDATE kv_pf SET v = 11 WHERE id = 1",
+            &[],
+        )
+        .await
+        .unwrap();
+
+        let mk_updates = |n: usize| -> Vec<(String, Vec<Datum>)> {
+            (1..=n)
+                .map(|i| (format!("UPDATE kv_pf SET v = {i} WHERE id = {i}"), Vec::new()))
+                .collect()
+        };
+        assert_eq!(sql.collect_batch_tx_prefetch_keys(&t, "default", &mk_updates(1)).len(), 0);
+        assert_eq!(sql.collect_batch_tx_prefetch_keys(&t, "default", &mk_updates(2)).len(), 2);
+        assert_eq!(sql.collect_batch_tx_prefetch_keys(&t, "default", &mk_updates(5)).len(), 5);
+        assert_eq!(sql.collect_batch_tx_prefetch_keys(&t, "default", &mk_updates(32)).len(), 32);
+        assert_eq!(sql.collect_batch_tx_prefetch_keys(&t, "default", &mk_updates(64)).len(), 64);
+        assert_eq!(sql.collect_batch_tx_prefetch_keys(&t, "default", &mk_updates(65)).len(), 0);
+
+        // Execute real 10-stmt, 64-stmt, and 65-stmt batch transactions end-to-end.
+        let mk_inserts = |start: usize, count: usize| -> Vec<(String, Vec<Datum>)> {
+            (start..start + count)
+                .map(|i| (format!("INSERT INTO kv_pf VALUES ({i}, {})", i * 10), Vec::new()))
+                .collect()
+        };
+        let (r10, _) = sql
+            .execute_batch_tx(
+                &t,
+                "default",
+                IsolationLevel::RepeatableRead,
+                Durability::Sync,
+                mk_inserts(100, 10),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r10.len(), 10);
+        let (r64, _) = sql
+            .execute_batch_tx(
+                &t,
+                "default",
+                IsolationLevel::RepeatableRead,
+                Durability::Sync,
+                mk_inserts(200, 64),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r64.len(), 64);
+        let (r65, _) = sql
+            .execute_batch_tx(
+                &t,
+                "default",
+                IsolationLevel::RepeatableRead,
+                Durability::Sync,
+                mk_inserts(400, 65),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r65.len(), 65);
+        let cnt = sql
+            .execute(&t, QueryRequestOpts::default(), "SELECT COUNT(*) FROM kv_pf", &[])
+            .await
+            .unwrap();
+        assert_eq!(cnt.rows, vec![vec![Datum::Int64(1 + 10 + 64 + 65)]]);
     }
 }

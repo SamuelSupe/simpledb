@@ -895,15 +895,27 @@ fn execute_alter_table_boxed<'a>(ctx: &'a Ctx<'a>, tx: &'a mut Tx, tbl: &'a str,
 }
 #[inline(never)]
 fn execute_insert_boxed<'a>(ctx: &'a Ctx<'a>, tx: &'a mut Tx, ins: Insert) -> BoxFut<'a, Res<Out>> {
-    Box::pin(execute_insert(ctx, tx, ins))
+    let dml_write = !ctx.dml_ignore && !ins.ignore;
+    Box::pin(crate::session::scope_dml_write(dml_write, execute_insert(ctx, tx, ins)))
 }
 #[inline(never)]
 fn execute_update_boxed<'a>(ctx: &'a Ctx<'a>, tx: &'a mut Tx, u: Update) -> BoxFut<'a, Res<Out>> {
-    Box::pin(execute_update(ctx, tx, u))
+    let dml_write = !ctx.dml_ignore;
+    Box::pin(crate::session::scope_dml_write(dml_write, execute_update(ctx, tx, u)))
 }
 #[inline(never)]
 fn execute_delete_boxed<'a>(ctx: &'a Ctx<'a>, tx: &'a mut Tx, del: Delete) -> BoxFut<'a, Res<Out>> {
     Box::pin(execute_delete(ctx, tx, del))
+}
+fn query_is_strict_dml_write(ctx: &Ctx<'_>, q: &Query) -> bool {
+    if ctx.dml_ignore {
+        return false;
+    }
+    match q.body.as_ref() {
+        Se::Insert(Stmt::Insert(ins)) => !ins.ignore,
+        Se::Update(_) => true,
+        _ => false,
+    }
 }
 #[inline(never)]
 pub fn execute_statement<'a>(
@@ -912,7 +924,8 @@ pub fn execute_statement<'a>(
     Box::pin(async move {
         bind_params(&mut stmt, params, &mut 0)?;
         if let Stmt::Query(q) = stmt {
-            return exec_query_root_boxed(ctx, tx, *q).await;
+            let dml_write = query_is_strict_dml_write(ctx, &q);
+            return crate::session::scope_dml_write(dml_write, exec_query_root_boxed(ctx, tx, *q)).await;
         }
         exec_stmt_boxed(ctx, tx, stmt).await
     })
@@ -1090,7 +1103,11 @@ afns! {
             Stmt::Savepoint { name } => exec_savepoint(tx, &name, 0, ro_lsn),
             Stmt::ReleaseSavepoint { name } => exec_savepoint(tx, &name, 1, ro_lsn),
             Stmt::Rollback { savepoint: Some(s), .. } => exec_savepoint(tx, &s, 2, ro_lsn),
-            Stmt::Query(q) => exec_query_root_boxed(ctx, tx, *q).await, Stmt::Truncate(tr) => {
+            Stmt::Query(q) => {
+                let dml_write = query_is_strict_dml_write(ctx, &q);
+                crate::session::scope_dml_write(dml_write, exec_query_root_boxed(ctx, tx, *q)).await
+            }
+            Stmt::Truncate(tr) => {
                 let tx = need_tx(tx)?; let (db, name) = ctx.res_priv(truncate_target(&tr)?, P::Ddl)?;
                 if let Some(result) = crate::session::truncate_temp_table(tx, &db, &name) {
                     result?;
@@ -1451,6 +1468,18 @@ async fn apply_set_assignment(
                     .ok_or_else(|| DbError::TypeError("sql_mode requires a string".into()))?
             };
             crate::session::set_mode(s)?;
+            if !is_def {
+                let stored_only = crate::session::stored_only_sql_mode_flags(s);
+                if !stored_only.is_empty() {
+                    crate::session::push_warning(simpledb_common::SqlWarning::note(
+                        1235,
+                        format!(
+                            "sql_mode flag(s) {} stored for compatibility only and not enforced at runtime",
+                            stored_only.join(", ")
+                        ),
+                    ));
+                }
+            }
         }
         "names" => {
             if is_def || val.is_null() {
@@ -1537,6 +1566,12 @@ async fn apply_set_assignment(
         "sql_auto_is_null" => {
             let b = if is_def { false } else { parse_mysql_bool(&val, var_name)? };
             ignore_no_session(crate::session::set_sql_auto_is_null(b))?;
+            if !is_def && b {
+                crate::session::push_warning(simpledb_common::SqlWarning::note(
+                    1235,
+                    "SET sql_auto_is_null = 1 accepted as compatibility no-op; WHERE auto_increment_col IS NULL lookup is not supported",
+                ));
+            }
         }
         "max_execution_time" => {
             let v = if is_def {
@@ -1550,6 +1585,14 @@ async fn apply_set_assignment(
         "information_schema_stats_expiry" => {
             let secs = if is_def { 86_400 } else { parse_mysql_u64(&val, var_name)? };
             ignore_no_session(crate::session::set_information_schema_stats_expiry(secs))?;
+            if !is_def && secs != 86_400 {
+                crate::session::push_warning(simpledb_common::SqlWarning::note(
+                    1235,
+                    format!(
+                        "SET information_schema_stats_expiry = {secs} accepted as compatibility no-op; INFORMATION_SCHEMA statistics are computed live"
+                    ),
+                ));
+            }
         }
         "lc_time_names" => {
             let loc = if is_def {
@@ -1559,6 +1602,15 @@ async fn apply_set_assignment(
                     .ok_or_else(|| DbError::TypeError("lc_time_names requires a string".into()))?
             };
             ignore_no_session(crate::session::set_lc_time_names(loc))?;
+            if !is_def && !loc.trim().eq_ignore_ascii_case("en_US") {
+                crate::session::push_warning(simpledb_common::SqlWarning::note(
+                    1235,
+                    format!(
+                        "SET lc_time_names = '{}' accepted as compatibility no-op; date/time names remain en_US",
+                        loc.trim()
+                    ),
+                ));
+            }
         }
         "wait_timeout" => {
             let secs = if is_def { 28_800 } else { parse_mysql_u64(&val, var_name)? };
@@ -1577,8 +1629,12 @@ async fn apply_set_assignment(
             ignore_no_session(crate::session::set_net_write_timeout(secs))?;
         }
         "lock_wait_timeout" => {
-            let secs = if is_def { 31_536_000 } else { parse_mysql_u64(&val, var_name)? };
-            ignore_no_session(crate::session::set_lock_wait_timeout(secs))?;
+            if is_def {
+                ignore_no_session(crate::session::reset_lock_wait_timeout())?;
+            } else {
+                let secs = parse_mysql_u64(&val, var_name)?;
+                ignore_no_session(crate::session::set_lock_wait_timeout(secs))?;
+            }
         }
         "div_precision_increment" => {
             let inc = if is_def {
@@ -1594,9 +1650,25 @@ async fn apply_set_assignment(
             ignore_no_session(crate::session::set_div_precision_increment(inc))?;
         }
         // Standard mysqldump / connector session variables accepted as compatibility no-ops.
-        "sql_notes" | "sql_quote_show_create" | "sql_require_primary_key" | "sql_safe_updates" => {
+        "sql_notes" | "sql_quote_show_create" => {
             if !is_def {
                 let _ = parse_mysql_bool(&val, var_name)?;
+            }
+        }
+        "sql_require_primary_key" => {
+            if !is_def && parse_mysql_bool(&val, var_name)? {
+                crate::session::push_warning(simpledb_common::SqlWarning::note(
+                    1235,
+                    "SET sql_require_primary_key = 1 accepted as compatibility no-op; tables without primary key remain allowed",
+                ));
+            }
+        }
+        "sql_safe_updates" => {
+            if !is_def && parse_mysql_bool(&val, var_name)? {
+                crate::session::push_warning(simpledb_common::SqlWarning::note(
+                    1235,
+                    "SET sql_safe_updates = 1 accepted as compatibility no-op; unindexed UPDATE/DELETE restrictions are not enforced",
+                ));
             }
         }
         "character_set_database" | "collation_database" | "old_passwords" => {}

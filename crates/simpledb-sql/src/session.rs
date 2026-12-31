@@ -8,7 +8,7 @@ use simpledb_common::{
 use simpledb_txn::{LockMode, SESSION_LOCK_WAIT_TIMEOUT_MS, Transaction};
 use std::collections::{BTreeMap, HashMap as H};
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering as AO};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering as AO};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
@@ -66,6 +66,17 @@ const MODE_TIME_TRUNCATE_FRACTIONAL: u32 = 1 << 20;
 const MODE_ALLOW_INVALID_DATES: u32 = 1 << 21;
 
 const DEFAULT_MODE_FLAGS: u32 = MODE_STRICT_TRANS_TABLES | MODE_NO_ENGINE_SUBSTITUTION;
+/// Default MySQL `lock_wait_timeout` (seconds, 1 year) reported before an explicit session override.
+pub const DEFAULT_LOCK_WAIT_TIMEOUT_SECS: u64 = 31_536_000;
+
+const STORED_ONLY_MODES: &[(u32, &str)] = &[
+    (MODE_ANSI_QUOTES, "ANSI_QUOTES"),
+    (MODE_REAL_AS_FLOAT, "REAL_AS_FLOAT"),
+    (MODE_HIGH_NOT_PRECEDENCE, "HIGH_NOT_PRECEDENCE"),
+    (MODE_IGNORE_SPACE, "IGNORE_SPACE"),
+    (MODE_NO_DIR_IN_CREATE, "NO_DIR_IN_CREATE"),
+    (MODE_ALLOW_INVALID_DATES, "ALLOW_INVALID_DATES"),
+];
 
 static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -171,7 +182,7 @@ struct Sess {
     net_read_timeout: u64,
     net_write_timeout: u64,
     sql_auto_is_null: bool,
-    lock_wait_timeout: u64,
+    lock_wait_timeout_secs: Option<u64>,
     div_precision_increment: u8,
 }
 
@@ -182,6 +193,7 @@ pub(crate) struct SessSlot {
     div_by_zero_null: AtomicBool,
     foreign_key_checks: AtomicBool,
     sql_mode_flags: AtomicU32,
+    div_precision_increment: AtomicU8,
     inner: Mutex<Sess>,
     temp: Mutex<TempState>,
 }
@@ -340,7 +352,7 @@ impl Sessions {
             net_read_timeout: 30,
             net_write_timeout: 60,
             sql_auto_is_null: false,
-            lock_wait_timeout: 31_536_000,
+            lock_wait_timeout_secs: None,
             div_precision_increment: 4,
         };
         let slot = Arc::new(SessSlot {
@@ -350,6 +362,7 @@ impl Sessions {
             div_by_zero_null: AtomicBool::new(false),
             foreign_key_checks: AtomicBool::new(true),
             sql_mode_flags: AtomicU32::new(DEFAULT_MODE_FLAGS),
+            div_precision_increment: AtomicU8::new(4),
             inner: Mutex::new(s),
             temp: Mutex::new(TempState {
                 tables: H::new(),
@@ -410,6 +423,23 @@ impl Sessions {
         // Normal completion (whether Ok or Err) keeps LOCK TABLES locks; only task cancellation/panic releases them.
         g.2 = true;
         res
+    }
+    /// Scope `ACTIVE` read-only for metadata inspection (`describe_prepared_sql`) without
+    /// acquiring the per-session execution mutex or failing on missing/expired sessions.
+    pub(crate) async fn scope_readonly<T>(
+        self: &Arc<Self>,
+        t: &TenantContext,
+        id: Uuid,
+        f: impl Future<Output = T>,
+    ) -> T {
+        let slot = self.0.get(&id).map(|e| e.value().clone()).filter(|slot| {
+            let s = slot.inner.lock();
+            s.owner.0 == t.tenant_id && s.owner.1 == t.principal && s.touched.elapsed() < IDLE
+        });
+        match slot {
+            Some(slot) => ACTIVE.scope((self.clone(), id, slot), f).await,
+            None => f.await,
+        }
     }
     pub fn close(&self, t: &TenantContext, id: Uuid) -> DbResult<()> {
         let o = (t.tenant_id, &t.principal);
@@ -809,6 +839,7 @@ tokio::task_local! {
     pub(crate) static ACTIVE: (Arc<Sessions>, Uuid, Arc<SessSlot>);
     static DIV_BY_ZERO_OVERRIDE: bool;
     static SQL_MODE_FLAGS_OVERRIDE: u32;
+    static DML_WRITE_CONTEXT: bool;
     pub(crate) static STATELESS_META: Arc<Mutex<StatelessStmtMeta>>;
 }
 
@@ -817,6 +848,15 @@ pub(crate) async fn scope_stateless_meta<F: std::future::Future>(
     f: F,
 ) -> F::Output {
     STATELESS_META.scope(meta, f).await
+}
+
+pub(crate) async fn scope_dml_write<F: std::future::Future>(val: bool, f: F) -> F::Output {
+    DML_WRITE_CONTEXT.scope(val, f).await
+}
+
+#[inline]
+pub fn in_dml_write_context() -> bool {
+    DML_WRITE_CONTEXT.try_with(|&b| b).unwrap_or(false)
 }
 
 pub async fn scope_div_by_zero<F: std::future::Future>(val: bool, f: F) -> F::Output {
@@ -880,10 +920,40 @@ pub fn is_strict_sql_mode() -> bool {
 #[inline]
 pub fn div_by_zero_returns_null() -> bool {
     DIV_BY_ZERO_OVERRIDE.try_with(|&b| b).unwrap_or_else(|_| {
+        if let Ok(flags) = SQL_MODE_FLAGS_OVERRIDE.try_with(|&f| f) {
+            return (flags & MODE_DIV_BY_ZERO_NULL) != 0;
+        }
         ACTIVE
             .try_with(|(_, _, slot)| slot.div_by_zero_null.load(AO::Relaxed))
             .unwrap_or(false)
     })
+}
+
+/// MySQL 8.0/8.4 `ERROR_FOR_DIVISION_BY_ZERO` honesty:
+/// returns `true` only during non-IGNORE DML writes (`INSERT`/`UPDATE`) when both a strict
+/// SQL mode (`STRICT_TRANS_TABLES` / `STRICT_ALL_TABLES` / `TRADITIONAL`) and
+/// `ERROR_FOR_DIVISION_BY_ZERO` are enabled, unless `DIV_BY_ZERO_NULL` overrides to `NULL`.
+#[inline]
+pub fn error_for_division_by_zero_active() -> bool {
+    if div_by_zero_returns_null() || !in_dml_write_context() {
+        return false;
+    }
+    let flags = sql_mode_flags();
+    let strict = (flags & (MODE_STRICT_TRANS_TABLES | MODE_STRICT_ALL_TABLES | MODE_TRADITIONAL)) != 0;
+    let err_div0 = (flags & MODE_ERROR_FOR_DIVISION_BY_ZERO) != 0;
+    strict && err_div0
+}
+
+/// Return the canonical names of any stored-only (unenforced) `sql_mode` flags enabled by `value`
+/// (including via composite modes such as `ANSI`).
+pub fn stored_only_sql_mode_flags(value: &str) -> Vec<&'static str> {
+    let Ok((_, bits, _)) = parse_sql_mode(value) else {
+        return Vec::new();
+    };
+    STORED_ONLY_MODES
+        .iter()
+        .filter_map(|&(bit, name)| ((bits & bit) != 0).then_some(name))
+        .collect()
 }
 
 #[inline]
@@ -1420,8 +1490,19 @@ pub fn set_sql_auto_is_null(enabled: bool) -> DbResult<()> {
 
 pub fn lock_wait_timeout() -> u64 {
     ACTIVE
-        .try_with(|(_, _, slot)| slot.inner.lock().lock_wait_timeout)
-        .unwrap_or(31_536_000)
+        .try_with(|(_, _, slot)| slot.inner.lock().lock_wait_timeout_secs)
+        .ok()
+        .flatten()
+        .unwrap_or(DEFAULT_LOCK_WAIT_TIMEOUT_SECS)
+}
+
+/// Returns the explicit session `lock_wait_timeout` override in seconds, or `None` when the
+/// session is still using the default (`DEFAULT_LOCK_WAIT_TIMEOUT_SECS`).
+pub fn lock_wait_timeout_override_secs() -> Option<u64> {
+    ACTIVE
+        .try_with(|(_, _, slot)| slot.inner.lock().lock_wait_timeout_secs)
+        .ok()
+        .flatten()
 }
 
 pub fn set_lock_wait_timeout(secs: u64) -> DbResult<()> {
@@ -1431,14 +1512,22 @@ pub fn set_lock_wait_timeout(secs: u64) -> DbResult<()> {
         )));
     }
     with_s(|_, sess, _, _| {
-        sess.lock_wait_timeout = secs;
+        sess.lock_wait_timeout_secs = Some(secs);
         Ok(())
     })
 }
 
+pub fn reset_lock_wait_timeout() -> DbResult<()> {
+    with_s(|_, sess, _, _| {
+        sess.lock_wait_timeout_secs = None;
+        Ok(())
+    })
+}
+
+#[inline]
 pub fn div_precision_increment() -> u8 {
     ACTIVE
-        .try_with(|(_, _, slot)| slot.inner.lock().div_precision_increment)
+        .try_with(|(_, _, slot)| slot.div_precision_increment.load(AO::Relaxed))
         .unwrap_or(4)
 }
 
@@ -1448,8 +1537,9 @@ pub fn set_div_precision_increment(inc: u8) -> DbResult<()> {
             "div_precision_increment {inc} out of valid range (0..=30)"
         )));
     }
-    with_s(|_, sess, _, _| {
+    with_s(|_, sess, _, slot| {
         sess.div_precision_increment = inc;
+        slot.div_precision_increment.store(inc, AO::Relaxed);
         Ok(())
     })
 }
@@ -2333,6 +2423,66 @@ mod tests {
 
                 set_innodb_lock_wait_timeout(3)?;
                 assert_eq!(innodb_lock_wait_timeout_secs(), Some(3));
+
+                // div_precision_increment atomic read/write + bounds
+                assert_eq!(div_precision_increment(), 4);
+                set_div_precision_increment(0)?;
+                assert_eq!(div_precision_increment(), 0);
+                set_div_precision_increment(30)?;
+                assert_eq!(div_precision_increment(), 30);
+                assert!(set_div_precision_increment(31).is_err());
+
+                // lock_wait_timeout default, override, reset, bounds
+                assert_eq!(lock_wait_timeout(), DEFAULT_LOCK_WAIT_TIMEOUT_SECS);
+                assert_eq!(lock_wait_timeout_override_secs(), None);
+                set_lock_wait_timeout(2)?;
+                assert_eq!(lock_wait_timeout(), 2);
+                assert_eq!(lock_wait_timeout_override_secs(), Some(2));
+                reset_lock_wait_timeout()?;
+                assert_eq!(lock_wait_timeout(), DEFAULT_LOCK_WAIT_TIMEOUT_SECS);
+                assert_eq!(lock_wait_timeout_override_secs(), None);
+                assert!(set_lock_wait_timeout(0).is_err());
+                assert!(set_lock_wait_timeout(31_536_001).is_err());
+
+                // ERROR_FOR_DIVISION_BY_ZERO truth table across SELECT vs DML & sql_modes
+                set_mode(DEFAULT_SQL_MODE)?;
+                assert!(!error_for_division_by_zero_active());
+                assert!(!scope_dml_write(true, async { error_for_division_by_zero_active() }).await);
+
+                set_mode("STRICT_TRANS_TABLES,ERROR_FOR_DIVISION_BY_ZERO")?;
+                assert!(!error_for_division_by_zero_active());
+                assert!(scope_dml_write(true, async { error_for_division_by_zero_active() }).await);
+                assert!(
+                    !scope_dml_write(true, scope_div_by_zero(true, async {
+                        error_for_division_by_zero_active()
+                    }))
+                    .await
+                );
+
+                set_mode("STRICT_ALL_TABLES,ERROR_FOR_DIVISION_BY_ZERO")?;
+                assert!(scope_dml_write(true, async { error_for_division_by_zero_active() }).await);
+
+                set_mode("TRADITIONAL")?;
+                assert!(scope_dml_write(true, async { error_for_division_by_zero_active() }).await);
+
+                set_mode("ERROR_FOR_DIVISION_BY_ZERO")?;
+                assert!(!scope_dml_write(true, async { error_for_division_by_zero_active() }).await);
+
+                set_mode("STRICT_TRANS_TABLES,ERROR_FOR_DIVISION_BY_ZERO,DIV_BY_ZERO_NULL")?;
+                assert!(!scope_dml_write(true, async { error_for_division_by_zero_active() }).await);
+
+                // stored_only_sql_mode_flags audit
+                assert!(stored_only_sql_mode_flags(DEFAULT_SQL_MODE).is_empty());
+                assert!(stored_only_sql_mode_flags("TRADITIONAL").is_empty());
+                assert!(stored_only_sql_mode_flags("STRICT_TRANS_TABLES,ERROR_FOR_DIVISION_BY_ZERO,PIPES_AS_CONCAT").is_empty());
+                assert_eq!(
+                    stored_only_sql_mode_flags("ALLOW_INVALID_DATES,REAL_AS_FLOAT"),
+                    vec!["REAL_AS_FLOAT", "ALLOW_INVALID_DATES"]
+                );
+                assert_eq!(
+                    stored_only_sql_mode_flags("ANSI"),
+                    vec!["ANSI_QUOTES", "REAL_AS_FLOAT", "IGNORE_SPACE"]
+                );
                 Ok(())
             })
             .await
