@@ -721,7 +721,7 @@ mod collect;
 mod inflight;
 mod point;
 use collect::Collector;
-use inflight::{Batch, CmdKind, Prefix, ReplyPermit};
+use inflight::{Batch, CmdKind, FastWriteMeta, Prefix, ReplyPermit};
 pub(super) use point::{BindAttempt, Order, order_point_retry};
 impl Worker {
     async fn run(self, rx: mpsc::Receiver<Work>) {
@@ -1056,7 +1056,7 @@ impl Worker {
                 let fast_row_key = fop.single_row_key().cloned();
                 let min_ts = fop.min_ts();
                 type PlannedFastWrite =
-                    Option<(Option<PlannedItem>, Option<Reservation>, (u64, u64))>;
+                    Option<(Option<PlannedItem>, Option<Reservation>, FastWriteMeta)>;
                 let planned_fast: DbResult<PlannedFastWrite> = async {
                     if w.term != term {
                         return Ok(None);
@@ -1069,6 +1069,7 @@ impl Worker {
                             tenant,
                             instance,
                             schema: schema_ver,
+                            guard: hint_guard,
                             rows,
                             extra_writes,
                             receipt_key,
@@ -1080,6 +1081,7 @@ impl Worker {
                                 instance,
                                 schema_ver,
                                 min_ts,
+                                hint_guard,
                                 &rows,
                                 &extra_writes,
                                 &receipt_key,
@@ -1125,7 +1127,15 @@ impl Worker {
                                 receipt_key,
                                 receipt_val,
                             };
-                            Ok(Some((Some(item), Some(reservation), (ev.commit_ts, aff))))
+                            Ok(Some((
+                                Some(item),
+                                Some(reservation),
+                                FastWriteMeta {
+                                    commit_ts: ev.commit_ts,
+                                    affected: aff,
+                                    round: ev.round,
+                                },
+                            )))
                         }
                         single_op => {
                             let Some(ev) = eval_fast_single_op(
@@ -1157,7 +1167,15 @@ impl Worker {
                                 if let Some((k, v)) = ev.next_overlay {
                                     wave_overlay.insert(k, v);
                                 }
-                                return Ok(Some((None, Some(reservation), (shared_ts, ev.affected))));
+                                return Ok(Some((
+                                    None,
+                                    Some(reservation),
+                                    FastWriteMeta {
+                                        commit_ts: shared_ts,
+                                        affected: ev.affected,
+                                        round: ev.round,
+                                    },
+                                )));
                             }
                             let reservation = self.reserve_bytes(
                                 data,
@@ -1196,7 +1214,15 @@ impl Worker {
                                     extra_receipts: Vec::new(),
                                 },
                             };
-                            Ok(Some((Some(item), Some(reservation), (ev.commit_ts, ev.affected))))
+                            Ok(Some((
+                                Some(item),
+                                Some(reservation),
+                                FastWriteMeta {
+                                    commit_ts: ev.commit_ts,
+                                    affected: ev.affected,
+                                    round: ev.round,
+                                },
+                            )))
                         }
                     }
                 }
@@ -1441,6 +1467,7 @@ impl Worker {
             start,
             before,
             term,
+            strict: self.dr.mode == simpledb_common::native::Mode::Strict,
         };
         *seen = UNCERTAIN;
         if guard.is_some() || prefix.is_some() {
@@ -1570,6 +1597,7 @@ async fn eval_fast_batch_op(
     instance: Uuid,
     schema_ver: u64,
     min_ts: u64,
+    hint_guard: Option<ClockGuard>,
     rows: &[(Bytes, Bytes)],
     extra_writes: &[(Bytes, Bytes)],
     receipt_key: &Bytes,
@@ -1591,7 +1619,7 @@ async fn eval_fast_batch_op(
         check_keys.push(receipt_key.as_ref());
     }
     let Some((round, epoch, visible_ts, guard)) =
-        m.check_fast_write_gate(instance, schema_ver, min_ts, &check_keys)
+        m.check_fast_write_gate(instance, schema_ver, min_ts, &check_keys, hint_guard)?
     else {
         return Ok(None);
     };
@@ -1663,7 +1691,7 @@ async fn eval_fast_single_op(
         &gate_keys_buf[..]
     };
     let Some((round, epoch, visible_ts, guard)) =
-        m.check_fast_write_gate(instance, schema_ver, min_ts, gate_keys)
+        m.check_fast_write_gate(instance, schema_ver, min_ts, gate_keys, fop.guard())?
     else {
         return Ok(None);
     };

@@ -64,9 +64,15 @@ fn planned(head: &Head) -> Option<Uuid> {
     }
 }
 async fn source(root: &str) -> DbResult<(Repository, Rebuild, RecoveryPlan)> {
-    let repo = Repository::discover(root, storage(root)?).await?;
+    source_with_store(root, storage(root)?).await
+}
+async fn source_with_store(
+    root: &str,
+    store: ObjectStoreClient,
+) -> DbResult<(Repository, Rebuild, RecoveryPlan)> {
+    let repo = Repository::discover(root, store.clone()).await?;
     let spec = repo.spec();
-    let rebuilt = replay_archive(spec.clone()).await?;
+    let rebuilt = replay_archive_with_store(spec.clone(), store).await?;
     let (transactions, unresolved_prepares) =
         audit_archive(&rebuilt.groups, rebuilt.manifest.strict.as_ref())?;
     let head = &rebuilt.head;
@@ -92,6 +98,12 @@ async fn source(root: &str) -> DbResult<(Repository, Rebuild, RecoveryPlan)> {
 }
 pub async fn inspect_archive(root: &str) -> DbResult<RecoveryPlan> {
     Ok(source(root).await?.2)
+}
+pub async fn inspect_archive_with_store(
+    root: &str,
+    store: ObjectStoreClient,
+) -> DbResult<RecoveryPlan> {
+    Ok(source_with_store(root, store).await?.2)
 }
 
 pub async fn restore_native(

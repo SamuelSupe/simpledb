@@ -24,6 +24,45 @@ impl Cluster {
     pub(super) async fn accept_publication(&self, publication: Publication) -> DbResult<Published> {
         self.accept_publication_for(publication, None).await
     }
+    /// Wait until a committed single-shard Raft position (`at`, `round`) is covered
+    /// by a published S3 Strict archive proof (`Published`) accepted by Meta.
+    ///
+    /// Fails closed with [`DbError::CommitOutcomeUnknown`] on timeout or invalid
+    /// coordinates; a `Mode::Strict` client write MUST NEVER be acknowledged without
+    /// a valid proof returned here.
+    pub async fn wait_strict_protected(
+        &self,
+        at: simpledb_common::native::Position,
+        round: u64,
+        budget: Duration,
+    ) -> DbResult<Published> {
+        let unknown = || {
+            DbError::CommitOutcomeUnknown(format!(
+                "strict archive proof pending for {}:{}",
+                at.group, at.index
+            ))
+        };
+        if at.index == 0 || at.term == 0 || round == 0 {
+            return Err(unknown());
+        }
+        let mut published = self.publication_updates();
+        self.wake_strict_publisher();
+        let wait = async {
+            loop {
+                if let Ok(r) = self.recovery().await
+                    && let Some(proof) = r.active
+                    && position_covered(self.spec.identity, at, round, &proof)
+                {
+                    return Ok::<_, DbError>(proof);
+                }
+                self.wake_strict_publisher();
+                let _ = tokio::time::timeout(Duration::from_millis(5), published.changed()).await;
+            }
+        };
+        tokio::time::timeout(budget, wait)
+            .await
+            .map_err(|_| unknown())?
+    }
     pub(super) async fn accept_publication_for(
         &self,
         publication: Publication,
@@ -231,6 +270,19 @@ impl Cluster {
     }
 }
 
+pub(crate) fn position_covered(
+    identity: simpledb_common::native::Identity,
+    at: simpledb_common::native::Position,
+    round: u64,
+    p: &Published,
+) -> bool {
+    p.identity == identity
+        && (p.round >= round
+            || (p.strict_delta && p.round.checked_add(1) == Some(round)))
+        && p.manifest != [0; 32]
+        && p.through.get(&at.group).is_some_and(|n| *n >= at.index)
+}
+
 fn classify_prefix(
     non_empty_groups: &BTreeSet<u64>,
     needs_cut_groups: &BTreeSet<u64>,
@@ -297,5 +349,49 @@ mod tests {
         assert!(!blocked);
         assert!(stalled.is_empty());
         assert!(pending);
+    }
+
+    #[test]
+    fn position_covered_enforces_strict_delta_full_cut_and_identity_invariants() {
+        let id = simpledb_common::native::Identity {
+            cluster_uuid: uuid::Uuid::from_u128(11),
+            generation: 1,
+        };
+        let g = uuid::Uuid::from_u128(22);
+        let at = Position {
+            group: g,
+            index: 15,
+            term: 2,
+        };
+        let delta = Published {
+            strict_delta: true,
+            identity: id,
+            sequence: 3,
+            round: 0,
+            manifest: [9; 32],
+            through: BTreeMap::from([(g, 15)]),
+        };
+        assert!(position_covered(id, at, 1, &delta));
+        assert!(!position_covered(id, at, 2, &delta));
+
+        let mut below = delta.clone();
+        below.through.insert(g, 14);
+        assert!(!position_covered(id, at, 1, &below));
+
+        let mut zero_manifest = delta.clone();
+        zero_manifest.manifest = [0; 32];
+        assert!(!position_covered(id, at, 1, &zero_manifest));
+
+        let mut wrong_id = delta.clone();
+        wrong_id.identity.generation = 2;
+        assert!(!position_covered(id, at, 1, &wrong_id));
+
+        let full_cut = Published {
+            strict_delta: false,
+            round: 1,
+            ..delta
+        };
+        assert!(position_covered(id, at, 1, &full_cut));
+        assert!(!position_covered(id, at, 2, &full_cut));
     }
 }

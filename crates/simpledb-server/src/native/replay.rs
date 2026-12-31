@@ -110,14 +110,6 @@ impl Rebuild {
         }
     }
 }
-pub(super) async fn replay_at(
-    spec: Arc<ClusterSpec>,
-    head: Head,
-    publish_view: bool,
-) -> DbResult<Rebuild> {
-    let cfg = ObjectStoreConfig::from_uri(&spec.dr.root).map_err(crate::sem_err)?;
-    replay_from(spec, head, publish_view, ObjectStoreClient::new(&cfg)?).await
-}
 async fn replay_from(
     spec: Arc<ClusterSpec>,
     head: Head,
@@ -224,9 +216,15 @@ impl Rebuild {
 }
 pub async fn replay_archive(spec: Arc<ClusterSpec>) -> DbResult<Rebuild> {
     let cfg = ObjectStoreConfig::from_uri(&spec.dr.root).map_err(crate::sem_err)?;
-    let repo = Repository::new(spec.clone(), ObjectStoreClient::new(&cfg)?);
+    replay_archive_with_store(spec, ObjectStoreClient::new(&cfg)?).await
+}
+pub async fn replay_archive_with_store(
+    spec: Arc<ClusterSpec>,
+    store: ObjectStoreClient,
+) -> DbResult<Rebuild> {
+    let repo = Repository::new(spec.clone(), store.clone());
     let (head, _) = repo.latest().await?;
-    replay_at(spec, head, true).await
+    replay_from(spec, head, true, store).await
 }
 pub async fn verify_baseline(spec: Arc<ClusterSpec>) -> DbResult<VerifiedBase> {
     Ok(replay_archive(spec).await?.report())

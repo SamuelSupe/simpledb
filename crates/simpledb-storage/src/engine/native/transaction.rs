@@ -312,6 +312,14 @@ impl Transactions {
         !self.redo.is_empty()
     }
     #[inline]
+    pub(super) fn has_tx_lock(&self, key: &[u8]) -> bool {
+        self.locks.contains_key(key)
+    }
+    #[inline]
+    pub(super) fn has_private_lock(&self, key: &[u8]) -> bool {
+        self.private.contains_key(key)
+    }
+    #[inline]
     pub(super) fn has_any_key_lock(&self, key: &[u8]) -> bool {
         self.locks.contains_key(key) || self.private.contains_key(key)
     }

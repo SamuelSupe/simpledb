@@ -171,9 +171,11 @@ impl DataRead {
         }
     }
 }
-/// Single-shard leader-side fast write bypassing Meta TSO (Balanced mode only).
+/// Single-shard leader-side fast write (`Mode::Balanced` and `Mode::Strict`).
 /// Executed atomically inside the shard leader's wave sequencer (`pipeline::Worker`),
-/// folding concurrent hot-key updates into one deterministic `Action::Wave` Raft entry.
+/// folding concurrent hot-key updates into one deterministic `Action::FastWave` Raft entry.
+/// In `Mode::Strict`, versions stay private until covered by an S3 `strict_prefix` archive proof
+/// and `Cluster::fast_single_write` waits on `wait_strict_protected` before acknowledging.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum FastWriteOp {
     Insert {
@@ -182,6 +184,8 @@ pub enum FastWriteOp {
         schema: u64,
         #[serde(default)]
         min_ts: u64,
+        #[serde(default)]
+        guard: Option<simpledb_common::native::ClockGuard>,
         row_key: Bytes,
         row_val: Bytes,
         receipt_key: Bytes,
@@ -193,6 +197,8 @@ pub enum FastWriteOp {
         schema: u64,
         #[serde(default)]
         min_ts: u64,
+        #[serde(default)]
+        guard: Option<simpledb_common::native::ClockGuard>,
         row_key: Bytes,
         expected_cols: u16,
         patches: Vec<simpledb_common::codec::RowColPatch>,
@@ -205,6 +211,8 @@ pub enum FastWriteOp {
         schema: u64,
         #[serde(default)]
         min_ts: u64,
+        #[serde(default)]
+        guard: Option<simpledb_common::native::ClockGuard>,
         rows: Vec<(Bytes, Bytes)>,
         #[serde(default)]
         extra_writes: Vec<(Bytes, Bytes)>,
@@ -235,6 +243,22 @@ impl FastWriteOp {
             Self::Insert { min_ts, .. }
             | Self::AtomicUpdate { min_ts, .. }
             | Self::InsertBatch { min_ts, .. } => *min_ts = (*min_ts).max(floor),
+        }
+    }
+    #[inline]
+    pub fn guard(&self) -> Option<simpledb_common::native::ClockGuard> {
+        match self {
+            Self::Insert { guard, .. }
+            | Self::AtomicUpdate { guard, .. }
+            | Self::InsertBatch { guard, .. } => *guard,
+        }
+    }
+    #[inline]
+    pub fn set_guard(&mut self, next: simpledb_common::native::ClockGuard) {
+        match self {
+            Self::Insert { guard, .. }
+            | Self::AtomicUpdate { guard, .. }
+            | Self::InsertBatch { guard, .. } => *guard = Some(next),
         }
     }
     #[inline]
@@ -335,6 +359,7 @@ pub enum DataReply {
     FastPointBatch(Vec<Option<(u64, Option<Bytes>)>>),
     FastRange(Option<(u64, Vec<(Bytes, Bytes)>)>),
     FastWrite(Option<(u64, u64)>),
+    FastWriteStrict(Option<(u64, u64, Position, u64)>),
 }
 impl Data {
     pub async fn open(
@@ -576,15 +601,18 @@ impl Cluster {
         peer: &Peer,
         op: FastWriteOp,
     ) -> DbResult<DataReply> {
-        if self.spec.dr.mode != simpledb_common::native::Mode::Balanced
-            || self.baseline.clock
-            || self.baseline.write
-            || !self.optimizations.conditional
-        {
+        if self.baseline.clock || self.baseline.write || !self.optimizations.conditional {
             return Ok(DataReply::FastWrite(None));
         }
         let slot = self.data.local(id)?;
-        slot.pipeline.submit_fast_write(op, peer.current_term()).await
+        let reply = slot
+            .pipeline
+            .submit_fast_write(op, peer.current_term())
+            .await?;
+        if matches!(reply, DataReply::FastWriteStrict(Some(_))) {
+            self.wake_strict_publisher();
+        }
+        Ok(reply)
     }
     pub(super) async fn local_write(
         &self,
@@ -1256,19 +1284,18 @@ impl Cluster {
         }
     }
     /// Single-shard leader-side fast write (`FastWriteOp::Insert` / `AtomicUpdate` / `InsertBatch`)
-    /// in Balanced mode with a Meta TSO lower bound preserving Snapshot Isolation & External Consistency.
+    /// in both `Mode::Balanced` and `Mode::Strict` with a Meta TSO lower bound preserving Snapshot
+    /// Isolation & External Consistency (`INV-EC-1`), and full zero-loss S3 archive protection
+    /// (`wait_strict_protected`) before client ACK in `Mode::Strict`.
     pub async fn fast_single_write(
         &self,
         id: u64,
         mut op: FastWriteOp,
     ) -> DbResult<Option<(u64, u64)>> {
-        if self.spec.dr.mode != simpledb_common::native::Mode::Balanced
-            || self.baseline.clock
-            || self.baseline.write
-            || !self.optimizations.conditional
-        {
+        if self.baseline.clock || self.baseline.write || !self.optimizations.conditional {
             return Ok(None);
         }
+        let _commit_guard = self.track_commit()?;
         // INV-EC-1: Acquire a Meta TSO lower bound strictly above all prior snapshots and completed
         // cross-shard writes before committing so a quiet shard can never commit behind an already-
         // issued snapshot or earlier real-time write on another shard.
@@ -1284,13 +1311,23 @@ impl Cluster {
             Err(DbError::WriterFenced) => return Ok(None),
             Err(e) => return Err(e),
         };
-        if ticket.schema != op.schema() {
+        if ticket.schema != op.schema() || ticket.sealing {
             return Ok(None);
         }
         op.raise_min_ts(ticket.first);
+        op.set_guard(ticket.guard);
+        struct FastWriteAck {
+            commit_ts: u64,
+            affected: u64,
+            strict_pos: Option<(Position, u64)>,
+        }
         let call = Call::FastWrite(id, Box::new(op));
-        let mut reply = None;
-        for attempt in 0..2u8 {
+        let is_strict = self.spec.dr.mode == simpledb_common::native::Mode::Strict;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+        let mut published = is_strict.then(|| self.publication_updates());
+        let mut seal_retries = 0u8;
+        let mut pub_wait_ms = 1u64;
+        let reply: Option<FastWriteAck> = loop {
             if let Ok(clk) = self.local_clock()
                 && clk.sealing
                 && self.optimizations.seal_notify
@@ -1303,31 +1340,102 @@ impl Cluster {
                 .await;
             }
             let r = match self.route(id, &call).await {
-                Ok(Reply::Data(DataReply::FastWrite(v))) => v,
+                Ok(Reply::Data(DataReply::FastWrite(Some((commit_ts, affected))))) => {
+                    if is_strict {
+                        return Err(DbError::CommitOutcomeUnknown(format!(
+                            "strict fast write {commit_ts} missing archive position"
+                        )));
+                    }
+                    Some(FastWriteAck {
+                        commit_ts,
+                        affected,
+                        strict_pos: None,
+                    })
+                }
+                Ok(Reply::Data(DataReply::FastWriteStrict(Some((
+                    commit_ts,
+                    affected,
+                    pos,
+                    round,
+                ))))) => Some(FastWriteAck {
+                    commit_ts,
+                    affected,
+                    strict_pos: Some((pos, round)),
+                }),
+                Ok(Reply::Data(DataReply::FastWrite(None) | DataReply::FastWriteStrict(None))) => {
+                    None
+                }
                 Ok(_) => None,
                 Err(DbError::WriterFenced) => None,
+                Err(DbError::ServerBusy(msg))
+                    if is_strict && msg == "waiting for publication" =>
+                {
+                    let now = tokio::time::Instant::now();
+                    if now >= deadline {
+                        return Err(DbError::ServerBusy(msg));
+                    }
+                    self.wake_strict_publisher();
+                    let step = Duration::from_millis(pub_wait_ms).min(deadline - now);
+                    if let Some(rx) = published.as_mut() {
+                        if tokio::time::timeout(step, rx.changed()).await.is_ok() {
+                            pub_wait_ms = 1;
+                            let settle = Duration::from_millis(1)
+                                .min(deadline.saturating_duration_since(tokio::time::Instant::now()));
+                            if !settle.is_zero() {
+                                tokio::time::sleep(settle).await;
+                            }
+                        } else {
+                            pub_wait_ms = (pub_wait_ms + 1).min(5);
+                        }
+                    } else {
+                        tokio::time::sleep(step).await;
+                        pub_wait_ms = (pub_wait_ms + 1).min(5);
+                    }
+                    continue;
+                }
                 Err(e) => return Err(e),
             };
             if r.is_some()
-                || attempt == 1
+                || seal_retries >= 1
                 || !self.optimizations.seal_notify
                 || !self.local_clock().is_ok_and(|c| c.sealing)
             {
-                reply = r;
-                break;
+                break r;
             }
-        }
-        if let Some((commit_ts, affected)) = reply {
-            // Preserve strict external consistency: ensure Meta M has passed `commit_ts`.
+            seal_retries += 1;
+        };
+        if let Some(FastWriteAck {
+            commit_ts,
+            affected,
+            strict_pos,
+        }) = reply
+        {
+            // Preserve strict external consistency (INV-EC-1): ensure Meta M has passed `commit_ts`.
             // Once M advances to wall-clock `now_ms << 18`, the next ~200k writes satisfy
             // `commit_ts <= max_known_m_ts + 1` with zero Meta TSO RPCs.
-            if commit_ts > self.max_known_m_ts().saturating_add(1) {
-                self.timestamp(super::Demand {
-                    floor: commit_ts,
-                    ..Default::default()
-                })
-                .await
-                .map_err(|_| DbError::CommitOutcomeUnknown(format!("fast write {commit_ts}")))?;
+            let advance_m = async {
+                if commit_ts > self.max_known_m_ts().saturating_add(1) {
+                    self.timestamp(super::Demand {
+                        floor: commit_ts,
+                        ..Default::default()
+                    })
+                    .await
+                    .map_err(|_| DbError::CommitOutcomeUnknown(format!("fast write {commit_ts}")))?;
+                }
+                Ok::<_, DbError>(())
+            };
+            if is_strict {
+                let Some((pos, round)) = strict_pos else {
+                    return Err(DbError::CommitOutcomeUnknown(format!(
+                        "strict fast write {commit_ts} missing archive position"
+                    )));
+                };
+                // Zero-loss DR safety: NEVER acknowledge a Mode::Strict write until the
+                // committed Raft entry is covered by a published S3 `strict_prefix` proof.
+                let protect = self.wait_strict_protected(pos, round, Duration::from_secs(12));
+                tokio::try_join!(advance_m, protect)?;
+            } else {
+                advance_m.await?;
             }
             return Ok(Some((commit_ts, affected)));
         }

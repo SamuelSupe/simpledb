@@ -14,13 +14,20 @@ pub(super) enum CmdKind {
     FastWave { entries: usize, replies: usize },
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct FastWriteMeta {
+    pub(super) commit_ts: u64,
+    pub(super) affected: u64,
+    pub(super) round: u64,
+}
+
 pub(super) struct ReplyPermit {
     pub(super) reply: oneshot::Sender<DbResult<Option<DataReply>>>,
     pub(super) hold: Option<Reservation>,
     pub(super) _bytes: OwnedSemaphorePermit,
     pub(super) _slot: Option<OwnedSemaphorePermit>,
     pub(super) id: Uuid,
-    pub(super) fast_write: Option<(u64, u64)>,
+    pub(super) fast_write: Option<FastWriteMeta>,
 }
 pub(super) struct Batch {
     pub(super) replies: Vec<ReplyPermit>,
@@ -28,6 +35,7 @@ pub(super) struct Batch {
     pub(super) start: Instant,
     pub(super) before: Instant,
     pub(super) term: u64,
+    pub(super) strict: bool,
 }
 impl Batch {
     fn bytes(&self) -> u64 {
@@ -86,7 +94,12 @@ impl Batch {
                                     tracing::debug!(target:"simpledb::native_perf",tx=%p.id, group=%pos.group, term=pos.term, index=pos.index, width, raft_us,"data receipt");
                                 }
                                 let out = match p.fast_write {
-                                    Some((cts, aff)) => Ok(DataReply::FastWrite(Some((cts, aff)))),
+                                    Some(meta) if self.strict => Ok(DataReply::FastWriteStrict(
+                                        Some((meta.commit_ts, meta.affected, pos, meta.round)),
+                                    )),
+                                    Some(meta) => {
+                                        Ok(DataReply::FastWrite(Some((meta.commit_ts, meta.affected))))
+                                    }
                                     None => Err(crate::cor_err("missing fast write metadata")),
                                 };
                                 errors += u64::from(out.is_err());
@@ -127,7 +140,12 @@ impl Batch {
                                     tracing::debug!(target:"simpledb::native_perf",tx=%p.id, group=%pos.group, term=pos.term, index=pos.index, width, raft_us,"data receipt");
                                 }
                                 let out = status.map(|s| match p.fast_write {
-                                    Some((cts, aff)) => DataReply::FastWrite(Some((cts, aff))),
+                                    Some(meta) if self.strict => DataReply::FastWriteStrict(
+                                        Some((meta.commit_ts, meta.affected, pos, meta.round)),
+                                    ),
+                                    Some(meta) => {
+                                        DataReply::FastWrite(Some((meta.commit_ts, meta.affected)))
+                                    }
                                     None => DataReply::Applied(ResultData::Transaction(Box::new(s))),
                                 });
                                 errors += u64::from(out.is_err());
@@ -158,10 +176,16 @@ impl Batch {
                                 if trace {
                                     tracing::debug!(target:"simpledb::native_perf",tx=%p.id, group=%ack.position.group, term=ack.position.term, index=ack.position.index, width, raft_us=self.before.elapsed().as_micros() as u64,"data receipt");
                                 }
-                                decode::<DbResult<ResultData>>(&ack.result)?
+                                let pos = ack.position;
+                                decode::<DbResult<ResultData>>(&ack.result)?.map(|rd| (pos, rd))
                             })
-                            .map(|rd| match p.fast_write {
-                                Some((cts, aff)) => DataReply::FastWrite(Some((cts, aff))),
+                            .map(|(pos, rd)| match p.fast_write {
+                                Some(meta) if self.strict => DataReply::FastWriteStrict(
+                                    Some((meta.commit_ts, meta.affected, pos, meta.round)),
+                                ),
+                                Some(meta) => {
+                                    DataReply::FastWrite(Some((meta.commit_ts, meta.affected)))
+                                }
                                 None => DataReply::Applied(rd),
                             });
                         errors += u64::from(out.is_err());
@@ -471,7 +495,7 @@ struct Candidate {
     start: Instant,
     commands: Vec<Vec<u8>>,
     cmd_kinds: Vec<CmdKind>,
-    items: Vec<(Reservation, Option<(u64, u64)>)>,
+    items: Vec<(Reservation, Option<FastWriteMeta>)>,
     keys: BTreeSet<Bytes>,
     low: u64,
 }
@@ -594,6 +618,7 @@ impl Worker {
                     tenant,
                     instance,
                     schema: schema_ver,
+                    guard: hint_guard,
                     rows,
                     extra_writes,
                     receipt_key,
@@ -606,6 +631,7 @@ impl Worker {
                         *instance,
                         *schema_ver,
                         min_ts,
+                        *hint_guard,
                         rows,
                         extra_writes,
                         receipt_key,
@@ -672,7 +698,14 @@ impl Worker {
                     fold_slots.clear();
                     fold_hdr = None;
                     planned_items.push(item);
-                    candidate.items.push((hold, Some((ev.commit_ts, aff))));
+                    candidate.items.push((
+                        hold,
+                        Some(FastWriteMeta {
+                            commit_ts: ev.commit_ts,
+                            affected: aff,
+                            round: ev.round,
+                        }),
+                    ));
                     continue;
                 }
                 let Ok(Some(ev)) = eval_fast_single_op(
@@ -711,7 +744,14 @@ impl Worker {
                             state.wave_overlay.insert(k, v);
                         }
                         state.bytes += delta_bytes;
-                        candidate.items.push((hold, Some((shared_ts, ev.affected))));
+                        candidate.items.push((
+                            hold,
+                            Some(FastWriteMeta {
+                                commit_ts: shared_ts,
+                                affected: ev.affected,
+                                round: ev.round,
+                            }),
+                        ));
                         continue;
                     }
                     Err(_) => break,
@@ -775,7 +815,14 @@ impl Worker {
                 state.bytes = next_bytes;
                 candidate.low = candidate.low.min(ev.commit_ts);
                 planned_items.push(item);
-                candidate.items.push((hold, Some((ev.commit_ts, ev.affected))));
+                candidate.items.push((
+                    hold,
+                    Some(FastWriteMeta {
+                        commit_ts: ev.commit_ts,
+                        affected: ev.affected,
+                        round: ev.round,
+                    }),
+                ));
                 continue;
             }
             if !state.can_add_std(slot, w) || (w.guarded && !w.covered_insert(&m.cursor())) {
@@ -1074,6 +1121,7 @@ impl Worker {
                         replies,
                         cmd_kinds: b.cmd_kinds,
                         term,
+                        strict: self.dr.mode == simpledb_common::native::Mode::Strict,
                     },
                     next_wave,
                 ));

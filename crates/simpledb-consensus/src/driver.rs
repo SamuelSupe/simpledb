@@ -1,4 +1,9 @@
-use crate::{disk::Disk, fault, *};
+use crate::{
+    disk::{Disk, JournalHandle, LaneCore},
+    fault,
+    wal_backend::{RaftEngineBackend, WalBackend, WalBatch},
+    *,
+};
 use protobuf::Message as _;
 use raft::{
     RawNode, SnapshotStatus, StateRole, Storage,
@@ -100,7 +105,8 @@ struct Endpoint {
     lease_until_ns: AtomicU64,
     lease_reads: AtomicU64,
     applied_notify: tokio::sync::Notify,
-    journal: Weak<Journal>,
+    journal: Weak<dyn JournalHandle>,
+    lane: Arc<LaneCore>,
     tx: mpsc::Sender<Event>,
     budget: Arc<Semaphore>,
     inbound: Arc<Semaphore>,
@@ -141,8 +147,8 @@ struct ApplyDone {
     error: Option<DbError>,
 }
 
-struct Driver {
-    node: RawNode<Disk>,
+struct Driver<B: WalBackend = RaftEngineBackend> {
+    node: RawNode<Disk<B>>,
     spec: Replica,
     machine: Arc<dyn StateMachine>,
     outbound: mpsc::Sender<Outbound>,
@@ -267,7 +273,7 @@ impl WaveGuard {
     pub fn term(&self) -> u64 {
         self.term
     }
-    fn allows(&self, d: &Driver) -> bool {
+    fn allows<B: WalBackend>(&self, d: &Driver<B>) -> bool {
         let r = &d.node.raft;
         self.group == d.spec.group.id
             && self.peer == d.spec.peer
@@ -341,6 +347,18 @@ impl Peer {
         outbound: mpsc::Sender<Outbound>,
         settings: Settings,
     ) -> DbResult<Self> {
+        Self::start_with_backend(journal, spec, create, machine, outbound, settings).await
+    }
+
+    /// Start one serialized group backed by any [`WalBackend`] implementation.
+    pub(crate) async fn start_with_backend<B: WalBackend>(
+        journal: Journal<B>,
+        spec: Replica,
+        create: bool,
+        machine: Arc<dyn StateMachine>,
+        outbound: mpsc::Sender<Outbound>,
+        settings: Settings,
+    ) -> DbResult<Self> {
         if settings.tick.is_zero()
             || settings.queue == 0
             || settings.max_bytes == 0
@@ -407,7 +425,8 @@ impl Peer {
         let (done, stopped) = watch::channel(false);
         // A retained routing or monitoring handle must not keep the old
         // engine's exclusive file lock after shutdown has acknowledged.
-        let journal = Arc::new(node.store().journal.clone());
+        let lane = node.store().journal.lane_core();
+        let journal: Arc<dyn JournalHandle> = Arc::new(node.store().journal.clone());
         let init_stable = node.store().last_index().unwrap_or(applied);
         let init_is_voter = node.raft.prs().conf().voters().contains(spec.peer);
         let inner = Arc::new(Endpoint {
@@ -429,6 +448,7 @@ impl Peer {
             lease_reads: AtomicU64::new(0),
             applied_notify: tokio::sync::Notify::new(),
             journal: Arc::downgrade(&journal),
+            lane,
             tx,
             budget: Arc::new(Semaphore::new(settings.max_bytes)),
             status,
@@ -641,12 +661,7 @@ impl Peer {
     }
     #[inline]
     pub fn is_healthy_fast(&self) -> bool {
-        !self.0.tx.is_closed()
-            && self
-                .0
-                .journal
-                .upgrade()
-                .is_none_or(|j| j.healthy().is_ok())
+        !self.0.tx.is_closed() && self.0.lane.healthy().is_ok()
     }
     #[inline]
     pub fn is_healthy_voter(&self) -> bool {
@@ -654,22 +669,14 @@ impl Peer {
     }
     #[inline]
     pub fn journal_syncing(&self) -> bool {
-        self.0
-            .journal
-            .upgrade()
-            .is_some_and(|j| j.is_syncing())
+        self.0.lane.is_syncing()
     }
     #[inline]
     pub fn journal_fsync_ewma_us(&self) -> u64 {
-        self.0
-            .journal
-            .upgrade()
-            .map_or(crate::disk::FSYNC_EWMA_INIT_US, |j| j.fsync_ewma_us())
+        self.0.lane.fsync_ewma_us()
     }
     pub async fn wait_journal_idle(&self) {
-        if let Some(j) = self.0.journal.upgrade() {
-            j.wait_sync_done().await;
-        }
+        self.0.lane.wait_sync_done().await;
     }
     pub fn status(&self) -> Status {
         let mut s = self.0.status.borrow().clone();
@@ -687,9 +694,7 @@ impl Peer {
         if s.fault.is_none() {
             if self.0.tx.is_closed() {
                 s.fault = Some("stopped".into());
-            } else if let Some(j) = self.0.journal.upgrade()
-                && let Err(e) = j.healthy()
-            {
+            } else if let Err(e) = self.0.lane.healthy() {
                 s.fault = Some(e.to_string());
             }
         }
@@ -1045,10 +1050,7 @@ impl Peer {
         self.call(Action::Checkpoint).await.map(|r| r.position)
     }
     pub fn journal_id(&self) -> Option<usize> {
-        self.0
-            .journal
-            .upgrade()
-            .map(|j| Arc::as_ptr(&j) as usize)
+        self.0.journal.upgrade().map(|j| j.instance_id())
     }
     pub fn purge_log_files(&self) -> DbResult<Vec<u64>> {
         self.0
@@ -1091,7 +1093,7 @@ impl Peer {
     }
 }
 
-impl Driver {
+impl<B: WalBackend> Driver<B> {
     fn at(&self, index: u64, term: u64) -> Position {
         Position {
             group: self.spec.group.uuid,

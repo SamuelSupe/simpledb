@@ -276,11 +276,11 @@ impl Store {
     }
     pub fn can_lazy_begin(&self) -> bool {
         let c = &self.tx.cluster;
-        if c.spec.dr.mode != Mode::Balanced
-            || c.baseline.clock
-            || c.baseline.separate_point
-            || !c.is_registered()
-        {
+        let mode_ok = match c.spec.dr.mode {
+            Mode::Balanced => !c.baseline.separate_point,
+            Mode::Strict => c.optimizations.conditional && !c.baseline.write,
+        };
+        if !mode_ok || c.baseline.clock || !c.is_registered() {
             return false;
         }
         let Some(cat) = self.catalog.read().clone() else {
@@ -1427,10 +1427,9 @@ impl Store {
         }
         Ok(out)
     }
-    fn fast_write_begin(&self) -> Option<(&Cluster, Arc<Frame>, Arc<Catalog>)> {
+    fn fast_write_begin(&self) -> Option<(&Cluster, Arc<Frame>, Arc<Catalog>, u64)> {
         let c = &self.tx.cluster;
-        if c.spec.dr.mode != Mode::Balanced
-            || c.baseline.clock
+        if c.baseline.clock
             || c.baseline.write
             || !c.optimizations.conditional
             || !c.optimizations.lazy_refresh
@@ -1440,14 +1439,21 @@ impl Store {
             return None;
         }
         let f = frame().ok()?;
-        if !f.is_lazy() {
+        let (cat, floor_ts) = if f.is_lazy() {
+            (self.catalog.read().clone()?, 0u64)
+        } else if c.spec.dr.mode == Mode::Strict {
+            let r = f.read().ok()?;
+            if r.snap.is_historical() {
+                return None;
+            }
+            (r.cat.clone(), r.snap.ts)
+        } else {
             return None;
-        }
-        let cat = self.catalog.read().clone()?;
+        };
         if !c.is_meta_lease_valid_for_catalog(cat.version) {
             return None;
         }
-        Some((c, f, cat))
+        Some((c, f, cat, floor_ts))
     }
     fn fast_single_receipt(&self, tid: u64, group_id: u64, receipt_id: &str) -> Option<(Bytes, Bytes)> {
         if receipt_id.is_empty() {
@@ -1812,7 +1818,9 @@ impl StorageEngine for Store {
         if expected_schema == 0 {
             return Ok(None);
         }
-        let Some((c, f, cat)) = self.fast_write_begin() else { return Ok(None); };
+        let Some((c, f, cat, floor_ts)) = self.fast_write_begin() else {
+            return Ok(None);
+        };
         if cat.version != expected_schema {
             return Ok(None);
         }
@@ -1824,7 +1832,8 @@ impl StorageEngine for Store {
             tenant: tid,
             instance: c.instance(),
             schema: cat.version,
-            min_ts,
+            min_ts: min_ts.max(floor_ts),
+            guard: None,
             row_key,
             row_val,
             receipt_key,
@@ -1852,7 +1861,9 @@ impl StorageEngine for Store {
         if expected_schema == 0 {
             return Ok(None);
         }
-        let Some((c, f, cat)) = self.fast_write_begin() else { return Ok(None); };
+        let Some((c, f, cat, floor_ts)) = self.fast_write_begin() else {
+            return Ok(None);
+        };
         if cat.version != expected_schema {
             return Ok(None);
         }
@@ -1864,7 +1875,8 @@ impl StorageEngine for Store {
             tenant: tid,
             instance: c.instance(),
             schema: cat.version,
-            min_ts,
+            min_ts: min_ts.max(floor_ts),
+            guard: None,
             row_key,
             expected_cols,
             patches: patches.to_vec(),
@@ -1892,7 +1904,9 @@ impl StorageEngine for Store {
         if expected_schema == 0 || rows.is_empty() || rows.len() > 4096 || extra_writes.len() > 16_384 {
             return Ok(None);
         }
-        let Some((c, f, cat)) = self.fast_write_begin() else { return Ok(None); };
+        let Some((c, f, cat, floor_ts)) = self.fast_write_begin() else {
+            return Ok(None);
+        };
         if cat.version != expected_schema {
             return Ok(None);
         }
@@ -1935,7 +1949,7 @@ impl StorageEngine for Store {
             Bytes::new()
         };
         // Case 1: All rows and secondary index entries route to a single shard -> 0/1-hop
-        // `FastWriteOp::InsertBatch` (zero Meta TSO, zero 2PC, zero `Transaction`).
+        // `FastWriteOp::InsertBatch` (single-shard FastBatch with Strict S3 archive barrier in Mode::Strict).
         if all_same_group {
             let receipt_opt = match &generated {
                 Some(g) => {
@@ -1950,7 +1964,8 @@ impl StorageEngine for Store {
                     tenant: tid,
                     instance: c.instance(),
                     schema: cat.version,
-                    min_ts,
+                    min_ts: min_ts.max(floor_ts),
+                    guard: None,
                     rows,
                     extra_writes,
                     receipt_key,
@@ -1966,10 +1981,10 @@ impl StorageEngine for Store {
                 };
             }
         }
-        // Case 2: Multi-shard batch (e.g. partitioned rows + table-scoped secondary index shard,
-        // or rows spanning multiple partitions) -> direct 1-RTT `Protocol::AsyncOneRtt` commit
-        // bypassing local `Transaction`, `WriteBuffer`, and per-row `LockManager::acquire`.
-        if c.baseline.two_phase {
+        // Case 2: Multi-shard batch -> direct 1-RTT `Protocol::AsyncOneRtt` commit in Balanced mode ONLY.
+        // BUG-C1 invariant: `Protocol::AsyncOneRtt` is strictly FORBIDDEN in `Mode::Strict`;
+        // multi-shard batches in `Mode::Strict` fall back to normal Strict 2PC (`Protocol::Two`).
+        if c.spec.dr.mode != Mode::Balanced || c.baseline.two_phase {
             return Ok(None);
         }
         let ctx = f.ensure_read().await?;
@@ -2455,7 +2470,7 @@ impl Store {
         // (`f.is_lazy()`) and `COMMIT_PIN` carries the transaction's pinned `start` snapshot
         // from `BEGIN`, reuse `start` + `cached_catalog()` whenever the node's bounded Meta
         // lease confirms the round/schema/security_epoch is current and not sealing.
-        let pinned_fast = if !ddl && f.is_lazy() {
+        let pinned_fast = if !ddl && self.tx.cluster.spec.dr.mode == Mode::Balanced && f.is_lazy() {
             let max_bl = COMMIT_KEY_BASELINES
                 .try_with(|m| m.values().copied().max().unwrap_or(0))
                 .unwrap_or(0);

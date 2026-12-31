@@ -33,7 +33,7 @@ fn ordinary(m: &Message, leader: u64, term: u64, tail: u64) -> Option<u64> {
         _ => None,
     }
 }
-impl Driver {
+impl<B: WalBackend> Driver<B> {
     pub(super) fn local_read_index(&mut self, token: &[u8]) {
         let begin = self.node.raft.msgs.len();
         self.node.read_index(token.to_vec());

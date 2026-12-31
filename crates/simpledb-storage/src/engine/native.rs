@@ -636,19 +636,25 @@ impl DataMachine {
     pub fn group_uuid(&self) -> Uuid {
         self.group.uuid
     }
+    #[inline]
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
     /// Check admission invariants for a single-shard leader-side fast write (`FastInsert` /
-    /// `FastAtomicUpdate`) bypassing Meta TSO in Balanced mode. Returns `(round, epoch,
-    /// visible_ts, guard)` if safe to execute directly inside the wave sequencer.
+    /// `FastAtomicUpdate` / `InsertBatch`) in both `Mode::Balanced` and `Mode::Strict`.
+    /// Returns `Ok(Some((round, epoch, visible_ts, guard)))` if safe to execute directly inside
+    /// the wave sequencer. In `Mode::Strict`, any key with an unpublished `private` lock returns
+    /// `Err(DbError::ServerBusy("waiting for publication"))` (matching `Transaction::check_key`)
+    /// so fast writes never read behind held versions and callers can retry after `Action::Protect`
+    /// rather than falling back to OCC conflict paths.
     pub fn check_fast_write_gate(
         &self,
         instance: Uuid,
         schema: u64,
         min_ts: u64,
         keys: &[&[u8]],
-    ) -> Option<(u64, u64, u64, simpledb_common::native::ClockGuard)> {
-        if self.mode != Mode::Balanced {
-            return None;
-        }
+        hint_guard: Option<simpledb_common::native::ClockGuard>,
+    ) -> R<Option<(u64, u64, u64, simpledb_common::native::ClockGuard)>> {
         let g = self.active.read();
         let cur = &g.state.cursor;
         if cur.activated.is_none()
@@ -656,14 +662,30 @@ impl DataMachine {
             || cur.closing.is_some()
             || cur.schema != schema
         {
-            return None;
+            return Ok(None);
         }
-        let guard = cur.clock?;
+        if self.mode == Mode::Strict && g.state.strict.full() {
+            return Ok(None);
+        }
+        let guard = match (cur.clock, hint_guard) {
+            (Some(cur_g), Some(h))
+                if h.identity == self.identity
+                    && h.revision > cur_g.revision
+                    && h.exclusive >= cur_g.exclusive =>
+            {
+                h
+            }
+            (Some(cur_g), _) => cur_g,
+            (None, Some(h)) if h.identity == self.identity && cur.read_floor == 0 => h,
+            (None, _) => return Ok(None),
+        };
         let probe_ts = cur
             .timestamp
             .max(g.core.lock_table.max_read_ts())
             .max(min_ts);
-        let commit_ts = guard.next_commit(probe_ts).ok()?;
+        let Ok(commit_ts) = guard.next_commit(probe_ts) else {
+            return Ok(None);
+        };
         let eff_access = gate::Access {
             instance,
             ts: commit_ts - 1,
@@ -673,12 +695,15 @@ impl DataMachine {
             epoch: cur.epoch,
         };
         if g.state.gates.check(cur, &eff_access).is_err() {
-            return None;
+            return Ok(None);
         }
-        if keys.iter().any(|k| g.state.transactions.has_any_key_lock(k)) {
-            return None;
+        if keys.iter().any(|k| g.state.transactions.has_private_lock(k)) {
+            return Err(E::ServerBusy("waiting for publication".into()));
         }
-        Some((cur.round, cur.epoch, cur.visible_ts, guard))
+        if keys.iter().any(|k| g.state.transactions.has_tx_lock(k)) {
+            return Ok(None);
+        }
+        Ok(Some((cur.round, cur.epoch, cur.visible_ts, guard)))
     }
 
     /// Read the latest live value for `key` visible at `ts` directly from local `LsmCore`
@@ -1031,8 +1056,7 @@ impl DataMachine {
         count: usize,
         max_count: usize,
     ) -> R<()> {
-        if self.mode != Mode::Balanced
-            || count == 0
+        if count == 0
             || count > max_count
             || cur.activated.is_none()
             || cur.closing.is_some()
@@ -1078,6 +1102,7 @@ impl DataMachine {
 
     #[allow(clippy::too_many_arguments)]
     fn commit_fast_records(
+        &self,
         state: &mut State,
         core: &LsmCore,
         at: Position,
@@ -1111,23 +1136,37 @@ impl DataMachine {
         if state.pending.is_empty() {
             cur.oldest_pending_ms = created_ms;
         }
-        make_visible(core, cur, &seg);
+        let held = if self.mode == Mode::Strict {
+            for rec in &seg.records {
+                state.transactions.hold(at.index, &rec.ops);
+            }
+            Some(seg)
+        } else {
+            make_visible(core, cur, &seg);
+            None
+        };
         match state.pending.entry(at.index) {
             std::collections::btree_map::Entry::Vacant(slot) => {
                 cur.pending_writes += 1;
                 slot.insert(Pending {
                     lsn: final_lsn,
-                    ts: max_ts,
+                    ts: min_ts,
                     created_ms,
                     bytes: total_bytes,
-                    held: None,
+                    held,
                 });
             }
             std::collections::btree_map::Entry::Occupied(mut slot) => {
                 let p = slot.get_mut();
                 p.lsn = final_lsn;
-                p.ts = p.ts.max(max_ts);
+                p.ts = p.ts.min(min_ts);
                 p.bytes = p.bytes.saturating_add(total_bytes);
+                if let (Some(existing), Some(mut extra)) = (&mut p.held, held) {
+                    existing.wal_seq = final_lsn;
+                    existing.min_ts = existing.min_ts.min(extra.min_ts);
+                    existing.max_ts = existing.max_ts.max(extra.max_ts);
+                    existing.records.append(&mut extra.records);
+                }
             }
         }
         state.strict.local(at, final_lsn);
@@ -1192,7 +1231,9 @@ impl DataMachine {
                 match (&e.row_key, &e.row_val) {
                     (Some(rk), Some(_)) => state.transactions.check_key(rk, e.tenant)?,
                     (None, None) => {
-                        if e.receipt_key.is_empty() && e.extra_receipts.is_empty() {
+                        if e.receipt_key.is_empty()
+                            && e.extra_receipts.iter().all(|(erk, _)| erk.is_empty())
+                        {
                             return Err(reject("empty fast wave entry"));
                         }
                     }
@@ -1226,7 +1267,7 @@ impl DataMachine {
             }
             records.push(TxnWalRecord { commit_ts: e.commit_ts, tenant_id: e.tenant, ops });
         }
-        Ok(Self::commit_fast_records(
+        Ok(self.commit_fast_records(
             state, core, at, guard, created_ms, min_ts, max_ts, total_bytes, records,
         ))
     }
@@ -1355,7 +1396,7 @@ impl DataMachine {
             }
             records.push(TxnWalRecord { commit_ts: b.commit_ts, tenant_id: b.tenant, ops });
         }
-        Ok(Self::commit_fast_records(
+        Ok(self.commit_fast_records(
             state, core, at, guard, created_ms, min_ts, max_ts, total_bytes, records,
         ))
     }
@@ -1426,10 +1467,11 @@ impl DataMachine {
             std::collections::btree_map::Entry::Occupied(mut slot) => {
                 let p = slot.get_mut();
                 p.lsn = lsn;
-                p.ts = p.ts.max(b.timestamp);
+                p.ts = p.ts.min(b.timestamp);
                 p.bytes = p.bytes.saturating_add(bytes);
                 if let (Some(existing), Some(mut extra)) = (&mut p.held, held) {
                     existing.wal_seq = lsn;
+                    existing.min_ts = existing.min_ts.min(extra.min_ts);
                     existing.max_ts = existing.max_ts.max(extra.max_ts);
                     existing.records.append(&mut extra.records);
                 }

@@ -3,6 +3,7 @@ mod disk;
 mod driver;
 mod pool;
 mod recovery;
+mod wal_backend;
 pub use recovery::{CopyBudget, CopyStats};
 #[cfg(test)]
 mod tests;
@@ -11,6 +12,7 @@ pub mod transport;
 
 pub use disk::{Journal, Record, RecordKind, SyncStats};
 pub use driver::{Admission, Peer, PendingWave, WaveGuard};
+pub use wal_backend::{RaftEngineBackend, RaftEngineBatch, WalBackend, WalBatch};
 pub use raft::eraftpb::{
     ConfChangeSingle, ConfChangeTransition, ConfChangeType, ConfChangeV2, Message,
 };

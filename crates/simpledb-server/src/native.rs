@@ -15,11 +15,14 @@ pub mod receipt;
 mod replay;
 mod restore;
 pub use restore::{
-    Isolation, RecoveryPlan, RestoreReport, inspect_archive, restore_native, retire_native,
+    Isolation, RecoveryPlan, RestoreReport, inspect_archive, inspect_archive_with_store,
+    restore_native, retire_native,
 };
 mod strict;
 pub use clock::{ClockStats, CommitGuard, DEFAULT_META_LEASE_TTL, Demand, MetaLeaseState, Snapshot};
-pub use replay::{Rebuild, VerifiedBase, replay_archive, verify_baseline};
+pub use replay::{
+    Rebuild, VerifiedBase, replay_archive, replay_archive_with_store, verify_baseline,
+};
 mod rpc;
 pub use data::{DataRead, DataReply, FastWriteOp};
 mod volume;

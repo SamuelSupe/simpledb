@@ -1946,3 +1946,355 @@ async fn sec_cd22_data_machine_load_rejects_corrupted_prewrite_bytes() {
         "over-reported prewrite_bytes must fail load with Corruption"
     );
 }
+
+#[tokio::test]
+async fn strict_mode_fast_wave_fast_batch_hold_private_record_strict_journal_and_replay_cleanly() {
+    use simpledb_common::codec;
+    use simpledb_common::native::ClockGuard;
+    use transaction::{Participant, Plan, Protocol, Step, audit_archive};
+
+    let s = spec(Mode::Strict);
+    let store = Osc::new(&simpledb_common::config::ObjectStoreConfig::Memory).unwrap();
+    let m = machine(&s, store.clone()).await;
+    init(&s, &m).await;
+    let act_at = Position {
+        group: m.meta,
+        index: 4,
+        term: 1,
+    };
+    step(&m, 3, Action::Activate { decision: act_at })
+        .await
+        .unwrap();
+    step(&m, 4, protect(&m, 3)).await.unwrap();
+    let clock = ClockGuard {
+        identity: s.identity,
+        revision: 1,
+        exclusive: 100_000,
+    };
+    let inst = Uuid::new_v4();
+
+    // Even before cur.clock is populated, passing hint_guard authorizes check_fast_write_gate.
+    let rk_hot = codec::encode_row_key_from_pk_bytes(1, 7, b"strict_hot");
+    let rk_other = codec::encode_row_key_from_pk_bytes(1, 7, b"strict_other");
+    let rk_disjoint = codec::encode_row_key_from_pk_bytes(1, 7, b"strict_disjoint");
+    assert!(
+        m.check_fast_write_gate(inst, 1, 100, &[rk_hot.as_ref()], None)
+            .unwrap()
+            .is_none()
+    );
+    let (round, epoch, vis_ts, g) = m
+        .check_fast_write_gate(inst, 1, 100, &[rk_hot.as_ref()], Some(clock))
+        .unwrap()
+        .expect("hint_guard unlocks initial Mode::Strict fast write");
+    assert_eq!((round, epoch, vis_ts, g), (1, 1, 0, clock));
+
+    let rck1 = codec::encode_idem_key(1, &codec::tx_receipt_idem_key(&format!("{:032x}", 11u128)));
+    let rck2 = codec::encode_idem_key(1, &codec::tx_receipt_idem_key(&format!("{:032x}", 12u128)));
+    let rck2_folded =
+        codec::encode_idem_key(1, &codec::tx_receipt_idem_key(&format!("{:032x}", 13u128)));
+    let rck_b = codec::encode_idem_key(1, &codec::tx_receipt_idem_key(&format!("{:032x}", 14u128)));
+    let rval = codec::encode_idem_value(u64::MAX, b"OK");
+
+    // 1. Apply FastWave (with folded hot-key updates + extra_receipts) in Mode::Strict.
+    let fw_action = Action::FastWave {
+        round: 1,
+        epoch: 1,
+        schema: 1,
+        guard: clock,
+        expected_lsn: 0,
+        created_ms: 2000,
+        entries: vec![
+            FastWaveEntry {
+                tenant: 1,
+                instance: inst,
+                commit_ts: 101,
+                row_key: Some(rk_hot.clone()),
+                row_val: Some(B::from_static(b"strict_v1")),
+                receipt_key: rck1.clone(),
+                receipt_val: rval.clone(),
+                extra_receipts: Vec::new(),
+            },
+            FastWaveEntry {
+                tenant: 1,
+                instance: inst,
+                commit_ts: 103,
+                row_key: Some(rk_hot.clone()),
+                row_val: Some(B::from_static(b"strict_v2")),
+                receipt_key: rck2.clone(),
+                receipt_val: rval.clone(),
+                extra_receipts: vec![(rck2_folded.clone(), rval.clone())],
+            },
+        ],
+    };
+    let ResultData::FastWave(n) = step(&m, 5, fw_action.clone()).await.unwrap() else {
+        panic!("expected FastWave(2)");
+    };
+    assert_eq!(n, 2);
+
+    // CRITICAL Mode::Strict invariant: versions MUST stay private/held until Action::Protect!
+    let cur = m.cursor();
+    assert_eq!(cur.lsn, 2);
+    assert_eq!(cur.timestamp, 103);
+    assert_eq!(cur.visible_lsn, 0);
+    assert_eq!(cur.visible_ts, 0);
+    assert_eq!(cur.pending_writes, 1);
+    assert!(m.waiting_for_publication(101));
+    assert!(m.waiting_for_publication(102));
+    assert!(!m.waiting_for_publication(100));
+    assert!(matches!(
+        m.view().get_raw(&rk_hot, 200).await,
+        Err(E::ReplicaStale { .. })
+    ));
+    assert!(m.read_live_row(&rk_hot, 200).await.unwrap().is_none());
+    // Private lock returns ServerBusy("waiting for publication") for overlapping fast writes on
+    // `rk_hot` or `rck2_folded` (matching `Transaction::check_key`), while disjoint keys remain open.
+    assert!(matches!(
+        m.check_fast_write_gate(inst, 1, 0, &[rk_hot.as_ref()], None),
+        Err(E::ServerBusy(ref msg)) if msg == "waiting for publication"
+    ));
+    assert!(matches!(
+        m.check_fast_write_gate(inst, 1, 0, &[rck2_folded.as_ref()], None),
+        Err(E::ServerBusy(ref msg)) if msg == "waiting for publication"
+    ));
+    assert!(
+        m.check_fast_write_gate(inst, 1, 0, &[rk_disjoint.as_ref()], None)
+            .unwrap()
+            .is_some()
+    );
+
+    // BUG-S1: empty-ops FastWaveEntry (including empty extra_receipts) MUST be rejected.
+    let empty_fw = Action::FastWave {
+        round: 1,
+        epoch: 1,
+        schema: 1,
+        guard: clock,
+        expected_lsn: 2,
+        created_ms: 2001,
+        entries: vec![FastWaveEntry {
+            tenant: 1,
+            instance: inst,
+            commit_ts: 105,
+            row_key: None,
+            row_val: None,
+            receipt_key: B::new(),
+            receipt_val: B::new(),
+            extra_receipts: vec![(B::new(), B::new())],
+        }],
+    };
+    assert!(step(&m, 6, empty_fw).await.is_err());
+
+    // BUG-C1: Protocol::AsyncOneRtt MUST remain strictly forbidden in Mode::Strict!
+    let w_a1 = vec![WriteOp::Put {
+        key: rk_other.clone(),
+        value: B::from_static(b"no-1rtt"),
+    }];
+    let g3_uuid = s.groups().nth(2).unwrap().uuid;
+    let plan_1rtt = Plan {
+        id: Uuid::new_v4(),
+        tenant: 1,
+        start: 104,
+        instance: inst,
+        round: 1,
+        schema: 1,
+        tables: vec![7],
+        guard: clock,
+        protocol: Protocol::AsyncOneRtt,
+        primary: m.group.id,
+        participants: BTreeMap::from([
+            (
+                m.group.id,
+                Participant::new(m.group.uuid, 1, &w_a1).unwrap(),
+            ),
+            (3, Participant::new(g3_uuid, 1, &w_a1).unwrap()),
+        ]),
+        created_ms: 2001,
+        resolve_after_ms: 62_000,
+        key_baselines: BTreeMap::new(),
+    };
+    assert!(
+        step(
+            &m,
+            6,
+            Action::Transaction(Box::new(Step::Start {
+                plan: plan_1rtt,
+                writes: w_a1,
+                expected_lsn: 2,
+                min_commit: 105,
+            }))
+        )
+        .await
+        .is_err(),
+        "BUG-C1: Mode::Strict must strictly reject Protocol::AsyncOneRtt"
+    );
+
+    // 2. Apply FastBatch + FastBatchWave on disjoint keys while index 5 is still pending.
+    let rk_b1 = codec::encode_row_key_from_pk_bytes(1, 7, b"sb1");
+    let rk_b2 = codec::encode_row_key_from_pk_bytes(1, 7, b"sb2");
+    let ik_b1 = codec::encode_index_key_ordered(
+        1,
+        7,
+        1,
+        &[simpledb_common::Datum::Int64(99)],
+        &[],
+        Some(b"sb1"),
+    );
+    let fb_action = Action::FastBatch {
+        round: 1,
+        epoch: 1,
+        schema: 1,
+        guard: clock,
+        expected_lsn: 2,
+        created_ms: 2002,
+        tenant: 1,
+        instance: inst,
+        commit_ts: 105,
+        rows: vec![
+            (rk_b1.clone(), B::from_static(b"sbv1")),
+            (rk_b2.clone(), B::from_static(b"sbv2")),
+        ],
+        extra_writes: vec![(ik_b1.clone(), B::new())],
+        receipt_key: rck_b.clone(),
+        receipt_val: rval.clone(),
+    };
+    let ResultData::FastWave(bn) = step(&m, 6, fb_action.clone()).await.unwrap() else {
+        panic!("expected FastWave(1)");
+    };
+    assert_eq!(bn, 1);
+
+    let rk_w1 = codec::encode_row_key_from_pk_bytes(1, 7, b"sw1");
+    let rk_w2 = codec::encode_row_key_from_pk_bytes(1, 7, b"sw2");
+    let fbw_action = Action::FastBatchWave {
+        round: 1,
+        epoch: 1,
+        schema: 1,
+        guard: clock,
+        expected_lsn: 3,
+        created_ms: 2003,
+        batches: vec![
+            FastBatchEntry {
+                tenant: 1,
+                instance: inst,
+                commit_ts: 107,
+                rows: vec![(rk_w1.clone(), B::from_static(b"swv1"))],
+                extra_writes: Vec::new(),
+                receipt_key: B::new(),
+                receipt_val: B::new(),
+            },
+            FastBatchEntry {
+                tenant: 1,
+                instance: inst,
+                commit_ts: 109,
+                rows: vec![(rk_w2.clone(), B::from_static(b"swv2"))],
+                extra_writes: Vec::new(),
+                receipt_key: B::new(),
+                receipt_val: B::new(),
+            },
+        ],
+    };
+    let ResultData::FastWave(wn) = step(&m, 7, fbw_action.clone()).await.unwrap() else {
+        panic!("expected FastWave(2)");
+    };
+    assert_eq!(wn, 2);
+
+    // Verify exact strict::Journal window & strict::select selection across indices 5, 6, 7.
+    let win = m.strict_window(3, 1).unwrap();
+    assert!(!win.needs_cut);
+    assert_eq!(win.len(), 3);
+    let sel = strict::select(&BTreeMap::from([(m.group.id, win)]), None).unwrap();
+    assert!(sel.open.is_empty());
+    assert_eq!(sel.ends[&m.group.id], (pos(&m, 7), 5));
+    m.strict_target(3, 1, pos(&m, 7), 5).unwrap();
+
+    // Unprotected checkpoint MUST be refused, while non-truncating backup + restore preserves held state.
+    assert!(m.checkpoint(pos(&m, 7)).await.unwrap().is_none());
+    let unexposed_backup = m.backup(pos(&m, 7)).await.unwrap().unwrap();
+    let cold_unexposed = machine(&s, store.clone()).await;
+    cold_unexposed
+        .restore(pos(&m, 7), &unexposed_backup)
+        .await
+        .unwrap();
+    assert_eq!(cold_unexposed.cursor().visible_lsn, 0);
+    assert_eq!(cold_unexposed.cursor().lsn, 5);
+    assert!(cold_unexposed.waiting_for_publication(109));
+
+    // 3. Apply Action::Protect covering index 7 -> exposes ALL held FastWave/FastBatch/FastBatchWave rows!
+    let proof = Published {
+        strict_delta: true,
+        identity: s.identity,
+        sequence: 4,
+        round: 0,
+        manifest: [8; 32],
+        through: BTreeMap::from([(m.group.uuid, 7)]),
+    };
+    step(&m, 8, Action::Protect(proof.clone())).await.unwrap();
+    let cur = m.cursor();
+    assert_eq!(cur.visible_lsn, 5);
+    assert_eq!(cur.visible_ts, 109);
+    assert_eq!(cur.protected_lsn, 5);
+    assert_eq!(cur.pending_writes, 0);
+    assert!(!m.waiting_for_publication(u64::MAX));
+    assert_eq!(m.active.read().state.transactions.record_count(), 0);
+
+    let v = m.view();
+    assert_eq!(
+        v.get_raw(&rk_hot, 101).await.unwrap().unwrap(),
+        b"strict_v1".as_slice()
+    );
+    assert_eq!(
+        v.get_raw(&rk_hot, 109).await.unwrap().unwrap(),
+        b"strict_v2".as_slice()
+    );
+    assert_eq!(v.get_raw(&rck2_folded, 109).await.unwrap().unwrap(), rval);
+    assert_eq!(
+        v.get_raw(&rk_b1, 109).await.unwrap().unwrap(),
+        b"sbv1".as_slice()
+    );
+    assert_eq!(
+        v.get_raw(&rk_b2, 109).await.unwrap().unwrap(),
+        b"sbv2".as_slice()
+    );
+    assert_eq!(
+        v.get_raw(&ik_b1, 109).await.unwrap().unwrap(),
+        b"".as_slice()
+    );
+    assert_eq!(
+        v.get_raw(&rk_w1, 109).await.unwrap().unwrap(),
+        b"swv1".as_slice()
+    );
+    assert_eq!(
+        v.get_raw(&rk_w2, 109).await.unwrap().unwrap(),
+        b"swv2".as_slice()
+    );
+
+    // audit_archive passes cleanly with zero unresolved prepares and zero pending/private leftovers.
+    assert_eq!(
+        audit_archive(&BTreeMap::from([(m.group.id, m.clone())]), None).unwrap(),
+        (0, 0)
+    );
+
+    // Checkpoint + cold restore succeeds cleanly post-Protect.
+    let ckpt = m.checkpoint(pos(&m, 7)).await.unwrap().unwrap();
+    let cold = machine(&s, store.clone()).await;
+    cold.restore(pos(&m, 7), &ckpt).await.unwrap();
+    assert_eq!(cold.audit_view().await.unwrap(), m.audit_view().await.unwrap());
+
+    // Simulate offline DR replay on a fresh Strict DataMachine using expose_restored(&proof).
+    let replayed = machine(&s, store).await;
+    init(&s, &replayed).await;
+    step(&replayed, 3, Action::Activate { decision: act_at })
+        .await
+        .unwrap();
+    step(&replayed, 4, protect(&replayed, 3)).await.unwrap();
+    step(&replayed, 5, fw_action).await.unwrap();
+    step(&replayed, 6, fb_action).await.unwrap();
+    step(&replayed, 7, fbw_action).await.unwrap();
+    replayed.expose_restored(&proof).unwrap();
+    assert_eq!(
+        audit_archive(&BTreeMap::from([(replayed.group.id, replayed.clone())]), None).unwrap(),
+        (0, 0)
+    );
+    assert_eq!(
+        replayed.audit_view().await.unwrap(),
+        m.audit_view().await.unwrap()
+    );
+}

@@ -60,7 +60,7 @@ impl Inbox {
 
     // Observe the very next selection only. No peek into the channel and no
     // changes to admission, timing or message order in the control arm.
-    pub fn observe_head(&mut self, driver: &Driver, event: Option<&Event>) {
+    pub fn observe_head<B: WalBackend>(&mut self, driver: &Driver<B>, event: Option<&Event>) {
         let Some((ready, start, end)) = self.observe.take() else {
             return;
         };
@@ -162,7 +162,7 @@ pub(super) struct Early {
     through: u64,
 }
 
-impl Driver {
+impl<B: WalBackend> Driver<B> {
     pub(super) fn new_reader(&mut self, fence: Option<ProofFence>) -> Vec<u8> {
         let token = Uuid::new_v4().as_bytes().to_vec();
         self.counters.read_rounds += 1;
@@ -266,7 +266,7 @@ impl Driver {
         &mut self,
         rd: &mut Ready,
         inbox: &mut Inbox,
-        mut ticket: SyncTicket,
+        mut ticket: SyncTicket<B>,
         failed: &mut Vec<(u64, bool)>,
     ) -> DbResult<Option<Early>> {
         let number = rd.number();
