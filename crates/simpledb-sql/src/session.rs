@@ -843,6 +843,87 @@ tokio::task_local! {
     pub(crate) static STATELESS_META: Arc<Mutex<StatelessStmtMeta>>;
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct SessionTaskScope {
+    active: Option<(Arc<Sessions>, Uuid, Arc<SessSlot>)>,
+    div_by_zero_override: Option<bool>,
+    sql_mode_flags_override: Option<u32>,
+    dml_write_context: Option<bool>,
+    stateless_meta: Option<Arc<Mutex<StatelessStmtMeta>>>,
+}
+
+impl SessionTaskScope {
+    pub(crate) fn capture() -> Self {
+        Self {
+            active: ACTIVE.try_with(Clone::clone).ok(),
+            div_by_zero_override: DIV_BY_ZERO_OVERRIDE.try_with(|&b| b).ok(),
+            sql_mode_flags_override: SQL_MODE_FLAGS_OVERRIDE.try_with(|&f| f).ok(),
+            dml_write_context: DML_WRITE_CONTEXT.try_with(|&b| b).ok(),
+            stateless_meta: STATELESS_META.try_with(Clone::clone).ok(),
+        }
+    }
+
+    pub(crate) async fn run<F: std::future::Future>(self, f: F) -> F::Output {
+        let f = async move {
+            match self.stateless_meta {
+                Some(m) => STATELESS_META.scope(m, f).await,
+                None => f.await,
+            }
+        };
+        let f = async move {
+            match self.dml_write_context {
+                Some(v) => DML_WRITE_CONTEXT.scope(v, f).await,
+                None => f.await,
+            }
+        };
+        let f = async move {
+            match self.sql_mode_flags_override {
+                Some(v) => SQL_MODE_FLAGS_OVERRIDE.scope(v, f).await,
+                None => f.await,
+            }
+        };
+        let f = async move {
+            match self.div_by_zero_override {
+                Some(v) => DIV_BY_ZERO_OVERRIDE.scope(v, f).await,
+                None => f.await,
+            }
+        };
+        match self.active {
+            Some(a) => ACTIVE.scope(a, f).await,
+            None => f.await,
+        }
+    }
+}
+
+thread_local! {
+    static CAPTURED_WARNINGS: std::cell::RefCell<Option<Vec<SqlWarning>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Intercept synchronous `push_warning` calls into `out` so speculative vectorized fallback
+/// flushes never emit duplicate warnings if a later batch triggers full scalar replay.
+pub(crate) fn with_captured_warnings<R>(out: &mut Vec<SqlWarning>, f: impl FnOnce() -> R) -> R {
+    struct Guard(Option<Vec<SqlWarning>>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let prev = self.0.take();
+            CAPTURED_WARNINGS.with(|c| *c.borrow_mut() = prev);
+        }
+    }
+    let prev = CAPTURED_WARNINGS.with(|c| c.borrow_mut().replace(Vec::new()));
+    let _guard = Guard(prev);
+    let res = f();
+    CAPTURED_WARNINGS.with(|c| {
+        if let Some(mut v) = c.borrow_mut().take() {
+            let room = MAX_WARNINGS.saturating_sub(out.len());
+            if room > 0 {
+                v.truncate(room);
+                out.append(&mut v);
+            }
+        }
+    });
+    res
+}
+
 pub(crate) async fn scope_stateless_meta<F: std::future::Future>(
     meta: Arc<Mutex<StatelessStmtMeta>>,
     f: F,
@@ -1083,6 +1164,19 @@ pub fn set_user_var(name: &str, val: Datum) -> DbResult<()> {
 }
 
 pub fn push_warning(warning: SqlWarning) {
+    let captured = CAPTURED_WARNINGS.with(|c| {
+        if let Some(buf) = c.borrow_mut().as_mut() {
+            if buf.len() < MAX_WARNINGS {
+                buf.push(warning.clone());
+            }
+            true
+        } else {
+            false
+        }
+    });
+    if captured {
+        return;
+    }
     if with_s(|_, sess, _, _| {
         if sess.warnings.len() < MAX_WARNINGS {
             sess.warnings.push(warning.clone());

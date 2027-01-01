@@ -22,7 +22,7 @@ use sqlparser::ast::{BinaryOperator as BO, Expr, InTarget, UnaryOperator as UO};
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 
 pub const VEC_BATCH_CAP: usize = 1024;
 const LINEAR_GROUP_MAX: usize = 8;
@@ -729,6 +729,11 @@ struct VecExprNode {
     val_ty: VecValType,
     mask_id: usize,
     uniform_scale: bool,
+    /// True iff this `CASE WHEN` mixes a `Float64` branch with an exact `Int64`/`Dec128` branch.
+    /// Such nodes are only valid as the direct root of `COUNT(expr)` (where only NULL-ness matters);
+    /// value-producing aggregates (`SUM`/`AVG`/`MIN`/`MAX`) and arithmetic reject them to preserve
+    /// per-row branch exactness in scalar SQL.
+    mixed_float_case: bool,
 }
 #[derive(Debug, Clone, Copy)]
 enum VecAggKind { CountStar, CountExpr(usize), Sum(usize), Avg(usize), Min(usize), Max(usize) }
@@ -872,10 +877,17 @@ impl<'a> DagBuilder<'a> {
         self.col_to_slot[ci] = slot;
         Some(slot)
     }
-    fn intern(&mut self, op: VecExprOp, val_ty: VecValType, mask_id: usize, uniform_scale: bool) -> usize {
+    fn intern(
+        &mut self,
+        op: VecExprOp,
+        val_ty: VecValType,
+        mask_id: usize,
+        uniform_scale: bool,
+        mixed_float_case: bool,
+    ) -> usize {
         if let Some(&id) = self.cse.get(&(op, mask_id)) { return id; }
         let id = self.nodes.len();
-        self.nodes.push(VecExprNode { op, val_ty, mask_id, uniform_scale });
+        self.nodes.push(VecExprNode { op, val_ty, mask_id, uniform_scale, mixed_float_case });
         self.cse.insert((op, mask_id), id);
         id
     }
@@ -1012,27 +1024,31 @@ impl<'a> DagBuilder<'a> {
             Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
                 let slot = self.ensure_col_slot(ex::try_resolve_col(e, self.scope)?)?;
                 match self.slot_kinds[slot] {
-                    ColKind::Int64 => Some(self.intern(VecExprOp::Col(slot), VecValType::Int64, mask_id, true)),
-                    ColKind::Dec128 { scale } => Some(self.intern(VecExprOp::Col(slot), VecValType::Dec128 { scale }, mask_id, true)),
-                    ColKind::Float64 => Some(self.intern(VecExprOp::Col(slot), VecValType::Float64, mask_id, true)),
+                    ColKind::Int64 => Some(self.intern(VecExprOp::Col(slot), VecValType::Int64, mask_id, true, false)),
+                    ColKind::Dec128 { scale } => Some(self.intern(VecExprOp::Col(slot), VecValType::Dec128 { scale }, mask_id, true, false)),
+                    ColKind::Float64 => Some(self.intern(VecExprOp::Col(slot), VecValType::Float64, mask_id, true, false)),
                     _ => None,
                 }
             }
             Expr::Value(_) => match eval_const(e)? {
-                Datum::Int64(v) => Some(self.intern(VecExprOp::ConstI64(v), VecValType::Int64, mask_id, true)),
+                Datum::Int64(v) => Some(self.intern(VecExprOp::ConstI64(v), VecValType::Int64, mask_id, true, false)),
                 Datum::Decimal(d) if d.scale() <= 18 => Some(self.intern(
                     VecExprOp::ConstDec(d.mantissa(), d.scale() as u8),
                     VecValType::Dec128 { scale: d.scale() as u8 },
                     mask_id,
                     true,
+                    false,
                 )),
-                Datum::Float64(f) => Some(self.intern(VecExprOp::ConstF64(f.to_bits()), VecValType::Float64, mask_id, true)),
+                Datum::Float64(f) => Some(self.intern(VecExprOp::ConstF64(f.to_bits()), VecValType::Float64, mask_id, true, false)),
                 _ => None,
             },
             Expr::UnaryOp { op: UO::Minus, expr } => {
                 let c = self.compile_expr_masked(expr, mask_id)?;
                 let cn = self.nodes[c];
-                Some(self.intern(VecExprOp::Neg(c), cn.val_ty, mask_id, cn.uniform_scale))
+                if cn.mixed_float_case {
+                    return None;
+                }
+                Some(self.intern(VecExprOp::Neg(c), cn.val_ty, mask_id, cn.uniform_scale, false))
             }
             Expr::BinaryOp { left, op, right } => {
                 let (l, r) = (
@@ -1040,6 +1056,9 @@ impl<'a> DagBuilder<'a> {
                     self.compile_expr_masked(right, mask_id)?,
                 );
                 let (ln, rn) = (self.nodes[l], self.nodes[r]);
+                if ln.mixed_float_case || rn.mixed_float_case {
+                    return None;
+                }
                 let any_float = ln.val_ty.is_float() || rn.val_ty.is_float();
                 let any_dec = ln.val_ty.is_dec() || rn.val_ty.is_dec();
                 let uniform = ln.uniform_scale && rn.uniform_scale;
@@ -1055,7 +1074,7 @@ impl<'a> DagBuilder<'a> {
                         } else {
                             VecValType::Int64
                         };
-                        Some(self.intern(VecExprOp::Add(a, b), val_ty, mask_id, any_float || uniform))
+                        Some(self.intern(VecExprOp::Add(a, b), val_ty, mask_id, any_float || uniform, false))
                     }
                     BO::Minus => {
                         let val_ty = if any_float {
@@ -1067,7 +1086,7 @@ impl<'a> DagBuilder<'a> {
                         } else {
                             VecValType::Int64
                         };
-                        Some(self.intern(VecExprOp::Sub(l, r), val_ty, mask_id, any_float || uniform))
+                        Some(self.intern(VecExprOp::Sub(l, r), val_ty, mask_id, any_float || uniform, false))
                     }
                     BO::Multiply => {
                         let (a, b) = if l <= r { (l, r) } else { (r, l) };
@@ -1080,11 +1099,11 @@ impl<'a> DagBuilder<'a> {
                         } else {
                             VecValType::Int64
                         };
-                        Some(self.intern(VecExprOp::Mul(a, b), val_ty, mask_id, any_float || uniform))
+                        Some(self.intern(VecExprOp::Mul(a, b), val_ty, mask_id, any_float || uniform, false))
                     }
                     BO::Divide => {
                         if any_float {
-                            Some(self.intern(VecExprOp::Div(l, r), VecValType::Float64, mask_id, true))
+                            Some(self.intern(VecExprOp::Div(l, r), VecValType::Float64, mask_id, true, false))
                         } else {
                             if !ln.uniform_scale {
                                 return None;
@@ -1101,6 +1120,7 @@ impl<'a> DagBuilder<'a> {
                                 VecValType::Dec128 { scale: res_scale as u8 },
                                 mask_id,
                                 true,
+                                false,
                             ))
                         }
                     }
@@ -1144,29 +1164,34 @@ impl<'a> DagBuilder<'a> {
                 };
                 for (pred_idx, then_id, branch_mask) in branches.into_iter().rev() {
                     let tn = self.nodes[then_id];
-                    let (val_ty, uniform_scale) = match cur_else {
+                    let (val_ty, uniform_scale, mixed_float_case) = match cur_else {
                         Some(eid) => {
                             let en = self.nodes[eid];
+                            let mixed = tn.mixed_float_case
+                                || en.mixed_float_case
+                                || (tn.val_ty.is_float() != en.val_ty.is_float());
                             if tn.val_ty.is_float() || en.val_ty.is_float() {
-                                (VecValType::Float64, true)
+                                (VecValType::Float64, !mixed, mixed)
                             } else if tn.val_ty.is_dec() || en.val_ty.is_dec() {
                                 let scale = tn.val_ty.scale().max(en.val_ty.scale());
                                 if scale > 28 { return None; }
                                 (
                                     VecValType::Dec128 { scale },
                                     tn.uniform_scale && en.uniform_scale && tn.val_ty == en.val_ty,
+                                    false,
                                 )
                             } else {
-                                (VecValType::Int64, tn.uniform_scale && en.uniform_scale)
+                                (VecValType::Int64, tn.uniform_scale && en.uniform_scale, false)
                             }
                         }
-                        None => (tn.val_ty, tn.uniform_scale),
+                        None => (tn.val_ty, tn.uniform_scale, tn.mixed_float_case),
                     };
                     let cid = self.intern(
                         VecExprOp::CaseWhen { pred_idx, then_id, else_id: cur_else },
                         val_ty,
                         branch_mask,
                         uniform_scale,
+                        mixed_float_case,
                     );
                     cur_else = Some(cid);
                 }
@@ -1244,13 +1269,17 @@ pub fn try_compile_vec_agg(schema: &TableSchema, plan: &PartialAggPlan) -> Optio
 
     let mut agg_kinds = Vec::with_capacity(plan.agg_items.len());
     for item in &plan.agg_items {
+        let compile_val_agg = |b: &mut DagBuilder<'_>, expr_sql: &str| -> Option<usize> {
+            let nid = b.compile_expr(parse_single_expr(expr_sql).ok()?.as_ref())?;
+            (!b.nodes[nid].mixed_float_case).then_some(nid)
+        };
         let k = match &item.op {
             PartialAggOp::CountStar => VecAggKind::CountStar,
             PartialAggOp::CountExpr { expr_sql, distinct: false } => VecAggKind::CountExpr(b.compile_expr(parse_single_expr(expr_sql).ok()?.as_ref())?),
-            PartialAggOp::Sum { expr_sql, distinct: false } => VecAggKind::Sum(b.compile_expr(parse_single_expr(expr_sql).ok()?.as_ref())?),
-            PartialAggOp::Avg { expr_sql, distinct: false } => VecAggKind::Avg(b.compile_expr(parse_single_expr(expr_sql).ok()?.as_ref())?),
-            PartialAggOp::Min { expr_sql } => VecAggKind::Min(b.compile_expr(parse_single_expr(expr_sql).ok()?.as_ref())?),
-            PartialAggOp::Max { expr_sql } => VecAggKind::Max(b.compile_expr(parse_single_expr(expr_sql).ok()?.as_ref())?),
+            PartialAggOp::Sum { expr_sql, distinct: false } => VecAggKind::Sum(compile_val_agg(&mut b, expr_sql)?),
+            PartialAggOp::Avg { expr_sql, distinct: false } => VecAggKind::Avg(compile_val_agg(&mut b, expr_sql)?),
+            PartialAggOp::Min { expr_sql } => VecAggKind::Min(compile_val_agg(&mut b, expr_sql)?),
+            PartialAggOp::Max { expr_sql } => VecAggKind::Max(compile_val_agg(&mut b, expr_sql)?),
             _ => return None,
         };
         agg_kinds.push(k);
@@ -1313,19 +1342,6 @@ impl FloatSrc<'_> {
         match *self {
             Self::F64(v) => Ok(v[i]),
             Self::I64(v) => Ok(v[i] as f64),
-            Self::Dec(v, scale) => dec128_to_f64_exact(v[i], scale),
-        }
-    }
-    #[inline]
-    fn get_case_exact(&self, i: usize) -> DbResult<f64> {
-        match *self {
-            Self::F64(v) => Ok(v[i]),
-            Self::I64(v) => {
-                if v[i].unsigned_abs() > (1u128 << 53) {
-                    return Err(DbError::DataOutOfRange("i64 > 2^53 in mixed float CASE".into()));
-                }
-                Ok(v[i] as f64)
-            }
             Self::Dec(v, scale) => dec128_to_f64_exact(v[i], scale),
         }
     }
@@ -1663,6 +1679,7 @@ pub struct VecAggWorker<'a> {
     pax_fb: Vec<u32>,
     pax_scratch: Vec<u8>,
     div_by_zero_warnings: u64,
+    fallback_warnings: Vec<SqlWarning>,
     pub rows_scanned: u64,
     pub rows_prefiltered: u64,
     pub rows_decoded: u64,
@@ -1799,6 +1816,7 @@ impl<'a> VecAggWorker<'a> {
             pax_fb: Vec::new(),
             pax_scratch: Vec::with_capacity(256),
             div_by_zero_warnings: 0,
+            fallback_warnings: Vec::new(),
             rows_scanned: 0,
             rows_prefiltered: 0,
             rows_decoded: 0,
@@ -1852,7 +1870,7 @@ impl<'a> VecAggWorker<'a> {
             }
             m
         });
-        let res = (|| -> DbResult<()> {
+        let res = crate::session::with_captured_warnings(&mut self.fallback_warnings, || -> DbResult<()> {
             for (idx, raw) in self.fallback_rows.drain(..).enumerate() {
                 budget.tick(idx)?;
                 simpledb_common::codec::decode_row_into_slice(
@@ -1890,7 +1908,7 @@ impl<'a> VecAggWorker<'a> {
                 }
             }
             Ok(())
-        })();
+        });
         self.fallback_rows.clear();
         budget.release_mem(std::mem::take(&mut self.fallback_bytes));
         res
@@ -2505,7 +2523,10 @@ impl<'a> VecAggWorker<'a> {
                                 self.div_by_zero_warnings = self.div_by_zero_warnings.saturating_add(1);
                                 if !*dnull {
                                     *dnull = true;
-                                    dok.resize(i, true);
+                                    match node_mask {
+                                        Some(m) => dok.extend(m[..i].iter().map(|&v| v == 1)),
+                                        None => dok.resize(i, true),
+                                    }
                                 }
                                 dv.push(0.0);
                                 dok.push(false);
@@ -2541,7 +2562,10 @@ impl<'a> VecAggWorker<'a> {
                                 self.div_by_zero_warnings = self.div_by_zero_warnings.saturating_add(1);
                                 if !*dnull {
                                     *dnull = true;
-                                    dok.resize(i, true);
+                                    match node_mask {
+                                        Some(m) => dok.extend(m[..i].iter().map(|&v| v == 1)),
+                                        None => dok.resize(i, true),
+                                    }
                                 }
                                 dv.push(0);
                                 dok.push(false);
@@ -2561,22 +2585,33 @@ impl<'a> VecAggWorker<'a> {
                         let (tsrc, tok, tnull) = src[then_id].as_float_src(tty);
                         let (dv, dok, dnull) = dst[0].as_float_mut();
                         dv.clear(); dok.clear();
+                        let mixed_count_only = node.mixed_float_case;
                         match (else_id, ety) {
                             (Some(eid), Some(ety)) => {
                                 let (esrc, eok, enull) = src[eid].as_float_src(ety);
                                 *dnull = tnull || enull;
                                 if !*dnull {
+                                    if mixed_count_only {
+                                        dv.resize(n, 0.0);
+                                    } else {
+                                        for i in 0..n {
+                                            if node_mask.is_some_and(|m| m[i] != 1) { dv.push(0.0); continue; }
+                                            dv.push(if cond[i] == 1 { tsrc.get(i)? } else { esrc.get(i)? });
+                                        }
+                                    }
+                                } else if mixed_count_only {
                                     for i in 0..n {
-                                        if node_mask.is_some_and(|m| m[i] != 1) { dv.push(0.0); continue; }
-                                        dv.push(if cond[i] == 1 { tsrc.get_case_exact(i)? } else { esrc.get_case_exact(i)? });
+                                        if node_mask.is_some_and(|m| m[i] != 1) { dv.push(0.0); dok.push(false); continue; }
+                                        let valid_i = if cond[i] == 1 { !tnull || tok[i] } else { !enull || eok[i] };
+                                        dv.push(0.0); dok.push(valid_i);
                                     }
                                 } else {
                                     for i in 0..n {
                                         if node_mask.is_some_and(|m| m[i] != 1) { dv.push(0.0); dok.push(false); continue; }
                                         let opt = if cond[i] == 1 {
-                                            (!tnull || tok[i]).then(|| tsrc.get_case_exact(i)).transpose()?
+                                            (!tnull || tok[i]).then(|| tsrc.get(i)).transpose()?
                                         } else {
-                                            (!enull || eok[i]).then(|| esrc.get_case_exact(i)).transpose()?
+                                            (!enull || eok[i]).then(|| esrc.get(i)).transpose()?
                                         };
                                         if let Some(v) = opt { dv.push(v); dok.push(true); } else { dv.push(0.0); dok.push(false); }
                                     }
@@ -2587,7 +2622,7 @@ impl<'a> VecAggWorker<'a> {
                                 for i in 0..n {
                                     if node_mask.is_some_and(|m| m[i] != 1) { dv.push(0.0); dok.push(false); continue; }
                                     if cond[i] == 1 && (!tnull || tok[i]) {
-                                        dv.push(tsrc.get_case_exact(i)?); dok.push(true);
+                                        dv.push(if mixed_count_only { 0.0 } else { tsrc.get(i)? }); dok.push(true);
                                     } else { dv.push(0.0); dok.push(false); }
                                 }
                             }
@@ -2883,25 +2918,14 @@ impl<'a> VecAggWorker<'a> {
         Ok(())
     }
 
-    pub fn finish(self, budget: &mut CellBudget) -> DbResult<PartialAggBatch> {
-        self.finish_collecting_warnings(budget, None)
-    }
-
-    pub fn finish_collecting_warnings(
-        mut self,
-        budget: &mut CellBudget,
-        warn_counter: Option<&AtomicU64>,
-    ) -> DbResult<PartialAggBatch> {
+    pub fn finish(mut self, budget: &mut CellBudget) -> DbResult<PartialAggBatch> {
         self.flush_batch(budget)?;
         self.flush_fallback(budget)?;
-        if self.div_by_zero_warnings > 0 {
-            if let Some(cnt) = warn_counter {
-                cnt.fetch_add(self.div_by_zero_warnings, Ordering::Relaxed);
-            } else {
-                for _ in 0..self.div_by_zero_warnings.min(MAX_DIV0_WARN_FLUSH) {
-                    crate::session::push_warning(SqlWarning::warning(1365, "Division by 0"));
-                }
-            }
+        for _ in 0..self.div_by_zero_warnings.min(MAX_DIV0_WARN_FLUSH) {
+            crate::session::push_warning(SqlWarning::warning(1365, "Division by 0"));
+        }
+        for w in self.fallback_warnings.drain(..) {
+            crate::session::push_warning(w);
         }
         if self.arena_charged_bytes > 0 {
             budget.release_mem(self.arena_charged_bytes);
@@ -3500,6 +3524,205 @@ mod regression_tests {
                 crate::session::set_div_precision_increment(29)?;
                 assert!(try_compile_vec_agg(&schema, &plan_int).is_none());
                 assert!(try_compile_vec_agg(&schema, &plan_dec).is_none());
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn mixed_float_case_rejected_for_value_aggs_and_arith_allowed_for_count_only() {
+        let mk_col = |id: u16, name: &str, dt: DataType| ColumnDef {
+            col_id: id,
+            name: name.into(),
+            data_type: dt,
+            declared_type: None,
+            nullable: true,
+            default_expr_sql: None,
+            on_update_precision: None,
+            auto_increment: false,
+            generated: None,
+            collation: Collation::Utf8mb4Bin,
+            comment: None,
+        };
+        let schema = TableSchema {
+            default_collation: Collation::Utf8mb4Bin,
+            table_id: 4,
+            db_id: 1,
+            name: "mcase".into(),
+            columns: vec![
+                mk_col(1, "id", DataType::BigInt),
+                mk_col(2, "f64", DataType::Double),
+                mk_col(3, "dv", DataType::Decimal { precision: 10, scale: 2 }),
+                mk_col(4, "iv", DataType::BigInt),
+            ],
+            primary_key: vec!["id".into()],
+            has_implicit_rowid: false,
+            indexes: vec![],
+            foreign_keys: vec![],
+            check_constraints: vec![],
+            has_inbound_fks: false,
+            has_triggers: false,
+            next_col_id: 5,
+            next_index_id: 1,
+            blob_inline_threshold_bytes: 4096,
+            partition: None,
+            schema_version: 1,
+            partition_group: None,
+            comment: None,
+            created_at_unix: 0,
+        };
+        let mk = |op: PartialAggOp| PartialAggPlan {
+            database: "default".into(),
+            table: "mcase".into(),
+            table_alias: None,
+            where_sql: None,
+            group_by_sql: vec![],
+            group_out_names: vec![],
+            projection_order: vec![(false, 0, "r".into())],
+            agg_items: vec![crate::partial_agg::PartialAggItem { out_name: "r".into(), op }],
+            having_sql: None,
+            order_by: vec![],
+            nulls_first: vec![],
+            limit: None,
+            offset: 0,
+        };
+        // Mixed Float64 + Decimal/Int64 CASE WHEN MUST be rejected for SUM/AVG/MIN/MAX and arithmetic!
+        for op in [
+            PartialAggOp::Sum { expr_sql: "CASE WHEN id > 10 THEN f64 ELSE dv END".into(), distinct: false },
+            PartialAggOp::Avg { expr_sql: "CASE WHEN id > 10 THEN f64 ELSE iv END".into(), distinct: false },
+            PartialAggOp::Min { expr_sql: "CASE WHEN id > 1 THEN f64 ELSE dv END".into() },
+            PartialAggOp::Max { expr_sql: "CASE WHEN id > 1 THEN f64 ELSE dv END".into() },
+            PartialAggOp::Sum { expr_sql: "(CASE WHEN id > 10 THEN f64 ELSE iv END) + 1".into(), distinct: false },
+            PartialAggOp::Sum { expr_sql: "(CASE WHEN id > 10 THEN f64 ELSE iv END) / 2".into(), distinct: false },
+            PartialAggOp::Sum { expr_sql: "-(CASE WHEN id > 10 THEN f64 ELSE iv END)".into(), distinct: false },
+        ] {
+            assert!(
+                try_compile_vec_agg(&schema, &mk(op.clone())).is_none(),
+                "mixed float/exact CASE must fall back to scalar for {op:?}"
+            );
+        }
+        // Allowed for direct COUNT(expr) and for pure-Float64 CASE WHEN branches.
+        assert!(try_compile_vec_agg(&schema, &mk(PartialAggOp::CountExpr {
+            expr_sql: "CASE WHEN f64 > 5.0 THEN f64 + dv ELSE 0 END".into(),
+            distinct: false,
+        })).is_some());
+        assert!(try_compile_vec_agg(&schema, &mk(PartialAggOp::Sum {
+            expr_sql: "CASE WHEN iv <> 0 THEN f64 / iv ELSE -f64 END".into(),
+            distinct: false,
+        })).is_some());
+    }
+
+    #[tokio::test]
+    async fn mid_scan_flush_fallback_captures_warnings_and_drops_on_later_overflow() {
+        let mk_col = |id: u16, name: &str, dt: DataType, coll: Collation| ColumnDef {
+            col_id: id,
+            name: name.into(),
+            data_type: dt,
+            declared_type: None,
+            nullable: false,
+            default_expr_sql: None,
+            on_update_precision: None,
+            auto_increment: false,
+            generated: None,
+            collation: coll,
+            comment: None,
+        };
+        let schema = TableSchema {
+            default_collation: Collation::MysqlGeneralCi,
+            table_id: 5,
+            db_id: 1,
+            name: "fb_warn".into(),
+            columns: vec![
+                mk_col(1, "id", DataType::BigInt, Collation::Utf8mb4Bin),
+                mk_col(2, "k", DataType::Varchar(Some(32)), Collation::MysqlGeneralCi),
+                mk_col(3, "a", DataType::BigInt, Collation::Utf8mb4Bin),
+                mk_col(4, "b", DataType::BigInt, Collation::Utf8mb4Bin),
+            ],
+            primary_key: vec!["id".into()],
+            has_implicit_rowid: false,
+            indexes: vec![],
+            foreign_keys: vec![],
+            check_constraints: vec![],
+            has_inbound_fks: false,
+            has_triggers: false,
+            next_col_id: 5,
+            next_index_id: 1,
+            blob_inline_threshold_bytes: 4096,
+            partition: None,
+            schema_version: 1,
+            partition_group: None,
+            comment: None,
+            created_at_unix: 0,
+        };
+        let plan = PartialAggPlan {
+            database: "default".into(),
+            table: "fb_warn".into(),
+            table_alias: None,
+            where_sql: None,
+            group_by_sql: vec!["k".into()],
+            group_out_names: vec!["k".into()],
+            projection_order: vec![(true, 0, "k".into()), (false, 0, "s".into())],
+            agg_items: vec![crate::partial_agg::PartialAggItem {
+                out_name: "s".into(),
+                op: PartialAggOp::Sum { expr_sql: "(a + 1) / b".into(), distinct: false },
+            }],
+            having_sql: None,
+            order_by: vec![],
+            nulls_first: vec![],
+            limit: None,
+            offset: 0,
+        };
+        let sessions = Arc::new(crate::session::Sessions::new(
+            Arc::default(),
+            crate::qos::TenantMemRegistry::new(),
+        ));
+        let t = simpledb_common::TenantContext::default_tenant();
+        let sid = sessions.open(&t).unwrap();
+        sessions
+            .run(&t, sid, std::time::Duration::from_secs(5), async {
+                let prog = try_compile_vec_agg(&schema, &plan).expect("plan compiles");
+                // 1. Feed >= 1024 non-ASCII rows (forcing mid-scan flush_fallback with div-by-zero),
+                //    followed by a row causing i64 addition overflow (`i64::MAX + 1`).
+                //    Worker fails with DataOutOfRange -> session warnings MUST remain empty!
+                let mut budget = CellBudget::new();
+                let mut worker = VecAggWorker::new(&prog, &schema, &plan);
+                let fb_row = simpledb_common::codec::encode_row_inline_datums(&[
+                    Datum::Int64(1),
+                    Datum::String("café".into()),
+                    Datum::Int64(10),
+                    Datum::Int64(0),
+                ]);
+                for _ in 0..=VEC_BATCH_CAP {
+                    worker.feed_raw(&fb_row, &mut budget)?;
+                }
+                assert!(
+                    crate::session::get_warnings().is_empty(),
+                    "mid-scan flush_fallback must buffer warnings, not leak into session before finish()"
+                );
+                let ov_row = simpledb_common::codec::encode_row_inline_datums(&[
+                    Datum::Int64(2),
+                    Datum::String("ascii".into()),
+                    Datum::Int64(i64::MAX),
+                    Datum::Int64(1),
+                ]);
+                worker.feed_raw(&ov_row, &mut budget)?;
+                let err = worker.finish(&mut budget);
+                assert!(matches!(err, Err(DbError::DataOutOfRange(_))));
+                assert!(
+                    crate::session::get_warnings().is_empty(),
+                    "failed worker must emit zero warnings into session"
+                );
+
+                // 2. Same mid-scan flush_fallback WITHOUT overflow -> finish() emits captured 1365 warnings!
+                let mut worker2 = VecAggWorker::new(&prog, &schema, &plan);
+                for _ in 0..=VEC_BATCH_CAP {
+                    worker2.feed_raw(&fb_row, &mut budget)?;
+                }
+                let ok_batch = worker2.finish(&mut budget)?;
+                assert_eq!(ok_batch.groups.len(), 1);
+                let warns = crate::session::get_warnings();
+                assert!(!warns.is_empty() && warns.iter().all(|w| w.code == 1365));
                 Ok(())
             })
             .await

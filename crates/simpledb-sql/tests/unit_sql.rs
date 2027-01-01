@@ -1442,6 +1442,48 @@ async fn phase4_vec_float64_exprs_aggs_and_group_by_oracle_parity() {
     assert_eq!(v_w.len(), o_w.len());
     assert_eq!(v_w.len(), 4);
 
+    // Mixed Float64 + exact Decimal/Int64 CASE WHEN must preserve exact scalar Datum types & precision!
+    sql.execute(
+        &t,
+        sopts(),
+        "CREATE TABLE f_case_mix (id BIGINT PRIMARY KEY, f64 DOUBLE, dv DECIMAL(10, 2), iv BIGINT)",
+        &[],
+    )
+    .await
+    .unwrap();
+    sql.execute(
+        &t,
+        sopts(),
+        "INSERT INTO f_case_mix VALUES (1, 1.5, 0.10, 2), (2, 2.5, 0.20, 3)",
+        &[],
+    )
+    .await
+    .unwrap();
+    storage.flush_memtable().await.unwrap();
+    for (label, q) in [
+        ("mixed_case_sum_dec", "SELECT SUM(CASE WHEN id > 10 THEN f64 ELSE dv END) FROM f_case_mix"),
+        ("mixed_case_avg_int", "SELECT AVG(CASE WHEN id > 10 THEN f64 ELSE iv END) FROM f_case_mix"),
+        ("mixed_case_minmax_dec", "SELECT MIN(CASE WHEN id > 1 THEN f64 ELSE dv END), MAX(CASE WHEN id > 1 THEN f64 ELSE dv END) FROM f_case_mix"),
+        ("mixed_case_arith", "SELECT SUM((CASE WHEN id > 10 THEN f64 ELSE iv END) + 1), SUM((CASE WHEN id > 10 THEN f64 ELSE iv END) / 2) FROM f_case_mix"),
+    ] {
+        let vec_r = sql.execute(&t, sopts(), q, &[]).await.unwrap().rows;
+        let orc_r = sql
+            .execute(&t, sopts(), &q.replace("FROM f_case_mix", "FROM (SELECT * FROM f_case_mix) AS _orc"), &[])
+            .await
+            .unwrap()
+            .rows;
+        assert_rows_exact_with_scale(&vec_r, &orc_r, label);
+        if label == "mixed_case_sum_dec" {
+            // Exact Decimal 0.10 + 0.20 = 0.30 (NOT Float64 0.30000000000000004!)
+            assert!(matches!(vec_r[0][0], Datum::Decimal(_)), "expected exact Decimal, got {:?}", vec_r[0][0]);
+            assert_eq!(vec_r[0][0].to_string_lossy().as_deref(), Some("0.30"));
+        }
+        if label == "mixed_case_minmax_dec" {
+            assert!(matches!(vec_r[0][0], Datum::Decimal(_)), "expected exact Decimal MIN, got {:?}", vec_r[0][0]);
+            assert_eq!(vec_r[0][0].to_string_lossy().as_deref(), Some("0.10"));
+        }
+    }
+
     // Strict DML INSERT ... SELECT with ERROR_FOR_DIVISION_BY_ZERO vs DIV_BY_ZERO_NULL.
     sql.execute(&t, sopts(), "CREATE TABLE f_out (grp DOUBLE, s DOUBLE)", &[]).await.unwrap();
     sql.execute(&t, sopts(), "SET sql_mode = 'STRICT_TRANS_TABLES,ERROR_FOR_DIVISION_BY_ZERO'", &[])

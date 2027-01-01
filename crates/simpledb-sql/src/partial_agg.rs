@@ -679,7 +679,7 @@ fns! {
                 let n_workers = workers.min(morsels.len());
                 let morsels = Arc::new(morsels);
                 let cursor = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-                let div0_warns = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                let sess_scope = crate::session::SessionTaskScope::capture();
                 let mut handles = Vec::with_capacity(n_workers);
                 let mut cancel = crate::cell_task::scheduler::CancelWorkers(Vec::with_capacity(n_workers));
                 for _ in 0..n_workers {
@@ -689,15 +689,18 @@ fns! {
                     let vp = vec_prog.clone();
                     let ms = morsels.clone();
                     let cur = cursor.clone();
-                    let dw = div0_warns.clone();
+                    let ss = sess_scope.clone();
                     let wb = budget.fork_worker(n_workers);
                     let h = tokio::spawn(async move {
-                        let mut guard = crate::cell_task::scheduler::ReleaseBudgetOnDrop(Some(wb));
-                        let batch = exec_partial_agg_morsels(
-                            &eng, &sch, tid, &pl, read_ts, &ms, &cur, vp.as_deref(), Some(dw.as_ref()), guard.0.as_mut().unwrap(),
-                        )
-                        .await?;
-                        Ok::<_, DbError>((batch, guard.0.take().unwrap()))
+                        ss.run(async move {
+                            let mut guard = crate::cell_task::scheduler::ReleaseBudgetOnDrop(Some(wb));
+                            let batch = exec_partial_agg_morsels(
+                                &eng, &sch, tid, &pl, read_ts, &ms, &cur, vp.as_deref(), guard.0.as_mut().unwrap(),
+                            )
+                            .await?;
+                            Ok::<_, DbError>((batch, guard.0.take().unwrap()))
+                        })
+                        .await
                     });
                     cancel.0.push(h.abort_handle());
                     handles.push(h);
@@ -714,10 +717,6 @@ fns! {
                     DbError::Internal,
                 )
                 .await?;
-                let warns = div0_warns.load(std::sync::atomic::Ordering::Relaxed);
-                for _ in 0..warns.min(1024) {
-                    crate::session::push_warning(SqlWarning::warning(1365, "Division by 0"));
-                }
                 return crate::vec_batch::merge_worker_batches_releasing(schema, plan, worker_batches, &mut budget);
             }
 
@@ -840,7 +839,6 @@ async fn try_run_vec_agg_morsels(
     check_locks: bool,
     bypass_cache: bool,
     prog: &crate::vec_batch::VecAggProgram,
-    div0_warns: Option<&std::sync::atomic::AtomicU64>,
     budget: &mut CellBudget,
 ) -> DbResult<Result<PartialAggBatch, Vec<usize>>> {
     let perc = PercolatorStorage::new(engine.clone());
@@ -881,7 +879,7 @@ async fn try_run_vec_agg_morsels(
         }
     }
     if !overflowed {
-        match worker.finish_collecting_warnings(&mut vb, div0_warns) {
+        match worker.finish(&mut vb) {
             Ok(batch) => {
                 if let Some(prof) = budget.profile() {
                     let skp = zm_counter.swap(0, std::sync::atomic::Ordering::Relaxed);
@@ -911,12 +909,11 @@ async fn exec_partial_agg_morsels(
     morsels: &[(Bytes, Bytes)],
     cursor: &std::sync::atomic::AtomicUsize,
     vec_prog: Option<&crate::vec_batch::VecAggProgram>,
-    div0_warns: Option<&std::sync::atomic::AtomicU64>,
     budget: &mut CellBudget,
 ) -> DbResult<PartialAggBatch> {
     let mut replay = Vec::new();
     if let Some(prog) = vec_prog {
-        match try_run_vec_agg_morsels(engine, schema, tid, plan, read_ts, morsels, Some(cursor), false, true, prog, div0_warns, budget).await? {
+        match try_run_vec_agg_morsels(engine, schema, tid, plan, read_ts, morsels, Some(cursor), false, true, prog, budget).await? {
             Ok(batch) => return Ok(batch),
             Err(claimed) => replay = claimed,
         }
@@ -957,7 +954,7 @@ async fn exec_partial_agg_subrange(
     if let Some(prog) = vec_prog {
         let single = [(Bytes::copy_from_slice(sk), Bytes::copy_from_slice(ek))];
         if let Ok(batch) = try_run_vec_agg_morsels(
-            engine, schema, tid, plan, read_ts, &single, None, check_locks, approx_entries >= 32_768, prog, None, budget,
+            engine, schema, tid, plan, read_ts, &single, None, check_locks, approx_entries >= 32_768, prog, budget,
         ).await? {
             return Ok(batch);
         }
@@ -1268,5 +1265,177 @@ mod tests {
         };
         let merged = merge_partial_agg_batches(&plan, vec![b1, b2], 1).unwrap();
         assert_eq!(merged.rows, vec![vec![D::UInt64(0b1010), D::UInt64(0b1111), D::UInt64(0b0110)]]);
+    }
+
+    #[tokio::test]
+    async fn parallel_morsels_preserve_session_scope_div_inc_warnings_and_strict_dml() {
+        use simpledb_catalog::{ColumnDef, TableSchema};
+        use simpledb_common::config::{ObjectStoreConfig, StorageConfig};
+        use simpledb_storage::{MutationKind, PercolatorMutation, PrimaryStorage};
+        use std::time::Duration;
+
+        let scfg = StorageConfig {
+            object_store: ObjectStoreConfig::Memory,
+            group_commit_interval_ms: 1,
+            sst_block_size_bytes: 8 << 10,
+            ..Default::default()
+        };
+        let storage = PrimaryStorage::open(scfg).await.unwrap();
+        let eng: Arc<dyn StorageEngine> = storage.clone();
+        let perc = PercolatorStorage::new(eng.clone());
+        let tid = 1u64;
+        let mk_col = |id: u16, name: &str, dt: Dt, coll: C| ColumnDef {
+            col_id: id,
+            name: name.into(),
+            data_type: dt,
+            declared_type: None,
+            nullable: false,
+            default_expr_sql: None,
+            on_update_precision: None,
+            auto_increment: false,
+            generated: None,
+            collation: coll,
+            comment: None,
+        };
+        let schema = TableSchema {
+            default_collation: C::MysqlGeneralCi,
+            table_id: 42,
+            db_id: 1,
+            name: "p_div".into(),
+            columns: vec![
+                mk_col(1, "id", Dt::BigInt, C::Utf8mb4Bin),
+                mk_col(2, "k", Dt::Varchar(Some(32)), C::MysqlGeneralCi),
+                mk_col(3, "a", Dt::BigInt, C::Utf8mb4Bin),
+                mk_col(4, "b", Dt::BigInt, C::Utf8mb4Bin),
+            ],
+            primary_key: vec!["id".into()],
+            has_implicit_rowid: false,
+            indexes: vec![],
+            foreign_keys: vec![],
+            check_constraints: vec![],
+            has_inbound_fks: false,
+            has_triggers: false,
+            next_col_id: 5,
+            next_index_id: 1,
+            blob_inline_threshold_bytes: 4096,
+            partition: None,
+            schema_version: 1,
+            partition_group: None,
+            comment: None,
+            created_at_unix: 0,
+        };
+
+        // Write 17_000 rows (> PARALLEL_THRESHOLD = 16_384) and flush to PAX v2 SST so
+        // `execute_partial_agg_precompiled` genuinely fans out across `tokio::spawn` morsel workers!
+        let total_rows = 17_000i64;
+        let mut muts = Vec::with_capacity(total_rows as usize);
+        for id in 1..=total_rows {
+            let (k, a, b) = if id == 1 {
+                // Non-ASCII CI key in first morsel forces `VecAggWorker::flush_fallback` inside a spawned worker!
+                ("café".to_owned(), 1i64, 3i64)
+            } else if id == total_rows - 1 {
+                // Zero divisor right before `g_ov` triggers warning 1365 (or DivisionByZero in strict DML)!
+                ("g0".to_owned(), 10i64, 0i64)
+            } else if id == total_rows {
+                // Large dividend in last morsel triggers `u128` overflow replay under high `div_precision_increment`!
+                ("g_ov".to_owned(), 9_000_000_000_000_000_000i64, 3i64)
+            } else {
+                ("g0".to_owned(), 1i64, 3i64)
+            };
+            let pk_suf = cd::encode_pk_suffix(&[D::Int64(id)]);
+            let lk = cd::encode_mvcc_row_logical_key(&pk_suf);
+            let raw = cd::encode_row_inline_datums(&[D::Int64(id), D::String(k), D::Int64(a), D::Int64(b)]);
+            muts.push(PercolatorMutation { logical_key: lk, kind: MutationKind::Put(raw) });
+        }
+        let cts = perc.commit_1pc(tid, schema.table_id, 100, muts).await.unwrap();
+        storage.flush_memtable().await.unwrap();
+
+        let plan = PartialAggPlan {
+            database: "default".into(),
+            table: "p_div".into(),
+            table_alias: None,
+            where_sql: None,
+            group_by_sql: vec!["k".into()],
+            group_out_names: vec!["k".into()],
+            projection_order: vec![(true, 0, "k".into()), (false, 0, "mn".into()), (false, 1, "c".into())],
+            agg_items: vec![
+                PartialAggItem { out_name: "mn".into(), op: Op::Min { expr_sql: "a / b".into() } },
+                PartialAggItem { out_name: "c".into(), op: Op::CountStar },
+            ],
+            having_sql: None,
+            order_by: vec![(0, false)],
+            nulls_first: vec![],
+            limit: None,
+            offset: 0,
+        };
+
+        let sessions = Arc::new(crate::session::Sessions::new(
+            Arc::default(),
+            crate::qos::TenantMemRegistry::new(),
+        ));
+        let tenant = simpledb_common::TenantContext::default_tenant();
+        let sid = sessions.open(&tenant).unwrap();
+
+        // 1. Custom div_precision_increment = 2: BOTH vectorized worker & `flush_fallback` ("café")
+        //    must honor scale = 2 (0.33, NOT default 0.3333) and emit warning 1365!
+        sessions
+            .run(&tenant, sid, Duration::from_secs(10), async {
+                crate::session::set_div_precision_increment(2)?;
+                crate::session::clear_warnings();
+                let batch = execute_partial_agg_on_cell(&eng, &schema, tid, &plan, cts + 1).await?;
+                let out = merge_for_schema(&plan, vec![batch], cts + 1, Some(&schema))?;
+                let cafe = out.rows.iter().find(|r| r[0] == D::String("café".into())).expect("café group");
+                assert_eq!(cafe[1].to_string_lossy().as_deref(), Some("0.33"), "fallback worker must inherit div_precision_increment=2");
+                assert_eq!(cafe[2], D::Int64(1));
+                let g0 = out.rows.iter().find(|r| r[0] == D::String("g0".into())).expect("g0 group");
+                assert_eq!(g0[1].to_string_lossy().as_deref(), Some("0.33"));
+                assert_eq!(g0[2], D::Int64(total_rows - 2));
+                let warns = crate::session::get_warnings();
+                assert_eq!(warns.len(), 1, "parallel morsels must deliver exact div-by-zero warning: {warns:?}");
+                assert_eq!(warns[0].code, 1365);
+
+                // 2. div_precision_increment = 29 (forces `vec_prog == None` -> parallel scalar morsels):
+                //    must honor scale = 29 (NOT default 4) and deliver warning 1365!
+                crate::session::set_div_precision_increment(29)?;
+                crate::session::clear_warnings();
+                let batch29 = execute_partial_agg_on_cell(&eng, &schema, tid, &plan, cts + 1).await?;
+                let out29 = merge_for_schema(&plan, vec![batch29], cts + 1, Some(&schema))?;
+                let cafe29 = out29.rows.iter().find(|r| r[0] == D::String("café".into())).unwrap();
+                assert_eq!(
+                    cafe29[1].to_string_lossy().as_deref(),
+                    Some("0.33333333333333333333333333333"),
+                    "parallel scalar morsels must inherit div_precision_increment=29"
+                );
+                let warns29 = crate::session::get_warnings();
+                assert_eq!(warns29.len(), 1);
+                assert_eq!(warns29[0].code, 1365);
+
+                // 3. div_precision_increment = 22 (forces vectorized -> u128 overflow replay on g_ov):
+                //    replayed morsels must inherit scale = 22 (NOT default 4) and emit warning 1365 ONCE!
+                crate::session::set_div_precision_increment(22)?;
+                crate::session::clear_warnings();
+                let batch22 = execute_partial_agg_on_cell(&eng, &schema, tid, &plan, cts + 1).await?;
+                let out22 = merge_for_schema(&plan, vec![batch22], cts + 1, Some(&schema))?;
+                let g0_22 = out22.rows.iter().find(|r| r[0] == D::String("g0".into())).unwrap();
+                assert_eq!(
+                    g0_22[1].to_string_lossy().as_deref(),
+                    Some("0.3333333333333333333333"),
+                    "overflow-replayed parallel morsels must inherit div_precision_increment=22"
+                );
+                assert_eq!(crate::session::get_warnings().len(), 1);
+
+                // 4. Strict DML `ERROR_FOR_DIVISION_BY_ZERO` inside parallel morsels (both vectorized & scalar fallback)!
+                crate::session::set_mode("STRICT_TRANS_TABLES,ERROR_FOR_DIVISION_BY_ZERO")?;
+                crate::session::set_div_precision_increment(2)?;
+                let err_vec = crate::session::scope_dml_write(true, execute_partial_agg_on_cell(&eng, &schema, tid, &plan, cts + 1)).await;
+                assert!(matches!(err_vec, Err(DbError::DivisionByZero)), "parallel vec strict DML must error: {err_vec:?}");
+                crate::session::set_div_precision_increment(29)?;
+                let err_sc = crate::session::scope_dml_write(true, execute_partial_agg_on_cell(&eng, &schema, tid, &plan, cts + 1)).await;
+                assert!(matches!(err_sc, Err(DbError::DivisionByZero)), "parallel scalar fallback strict DML must error: {err_sc:?}");
+                Ok(())
+            })
+            .await
+            .unwrap();
+        storage.graceful_shutdown().await.unwrap();
     }
 }
