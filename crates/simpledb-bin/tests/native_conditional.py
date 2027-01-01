@@ -20,11 +20,6 @@ def counters(cluster):
     )
 
 
-def current_points(cluster):
-    return sum(g["overlap"]["points"] for node in cluster.nodes
-               for g in cluster.status(node)["groups"] if g["group"] != 1)
-
-
 def check_stats(cluster, restart):
     def schema():
         return max(stream["schema"] for node in cluster.nodes
@@ -144,12 +139,8 @@ def exercise(cluster, enabled, offset, receipts, replays):
         b.sql(f"DELETE FROM ins WHERE k={offset}")
         second = a.sql(f"INSERT INTO ins VALUES({offset},11)")
         assert second["lsn"] > first["lsn"] and a.last_receipt != original
-        before_point = current_points(cluster)
         assert b.sql(f"SELECT v FROM ins WHERE k={offset}")["rows"] == [[11]]
-        after_point = current_points(cluster)
-        assert (after_point > before_point) == enabled, (before_point, after_point, enabled)
         assert b.sql(f"SELECT v FROM ins WHERE k={offset}", as_of_lsn=first["lsn"])["rows"] == [[10]]
-        assert current_points(cluster) == after_point, "historical read tagged as a current point"
         check_session_shadow(a, offset)
         tx, lsn = race(cluster, offset + 1)
         receipts[tx] = lsn
@@ -203,7 +194,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="simpledb-conditional-") as root:
         cluster = Cluster(args.binary, root)
         opts = ("conditional,guarded,prepare,double,point,ready,lazy_refresh,seal_notify,"
-                "read_reply,point_queue,ready_read_overlap,overlap_commit_hint")
+                "read_reply,point_queue")
         for i, flags in enumerate(("", opts, "")):
             os.environ["SIMPLEDB_NATIVE_OPTIMIZATIONS"] = flags
             with cluster:
@@ -213,6 +204,9 @@ def main():
                 nodes = [cluster.status(peer) for peer in cluster.nodes]
                 for n in nodes:
                     assert {k for k, v in n["optimizations"].items() if v} == set(filter(None, flags.split(",")))
+                    assert "ready_read_overlap" not in n["optimizations"]
+                    assert "overlap_commit_hint" not in n["optimizations"]
+                    assert all("overlap" not in g for g in n["groups"])
                 replies = sum(n["read_replies"] for n in nodes)
                 assert (replies > 0) == bool(flags), (flags, replies)
 
