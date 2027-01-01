@@ -4,21 +4,25 @@
 
 生产部署与变更见[原生集群部署和受控升级](NATIVE_OPERATIONS.md)。内部 HTTPS 节点须分别设置 `peer_cert_sha256`，值为本机 mTLS 叶证书 DER 摘要的 32 个字节组成的 JSON 数组。Kubernetes 工具从已核对的公开叶证书生成。回环 HTTP 测试无需这个字段。
 
-## 离线检查
+## 离线检查与建群清单生成
 
 ```sh
-simpledb cluster validate-native --file deploy/native/cluster.example.json
+# 按需生成 1 / 3 / 5 投票副本的规范化建群清单（默认 3 票）
+simpledb cluster init-native --voters 3 --streams 3 --dr-root s3://my-bucket/native-prod --output cluster.json
+
+# 离线校验清单（可选 --voters <1|3|5> 断言投票副本数）
+simpledb cluster validate-native --file deploy/native/cluster.example.json --voters 3
 ```
 
-[示例清单](../deploy/native/cluster.example.json)使用本地回环地址模拟三个故障域，不能作为生产隔离证明。部署时为每个集群、引导作业及卷生成新的 UUID，指定真实主机标识、节点地址与独立于节点的 S3 前缀。凭据不写入清单。该命令只校验清单并输出规范化摘要及初始组布局，不创建卷、不发布恢复根、不授予成员资格。
+[示例清单](../deploy/native/cluster.example.json)使用本地回环地址模拟三个故障域，不能作为生产隔离证明。部署时为每个集群、引导作业及卷生成新的 UUID，指定真实主机标识、节点地址与独立于节点的 S3 前缀。凭据不写入清单。`validate-native` 只校验清单并输出规范化摘要及初始组布局，不创建卷、不发布恢复根、不授予成员资格。
 
-建群时按名称排序固定 LS 的组号，Meta 使用组号 1。每组初始放置三个独立主机，第一项可用于优先发起选举，实际 Leader 由 Raft 决定。新增主机不自动获得投票权。默认 `placement=prefer_zone`，需要强制三个已知可用区时设置 `require_three_zones`。`dr.mode` 默认 `balanced`，也可显式设置 `strict`。主机地址、存储身份和角色须通过同一验证。恢复时递增代际，旧会话必须重新连接。
+建群时按名称排序固定 LS 的组号，Meta 使用组号 1。自 v2.6.0 起，每组支持配置 **1、3 或 5 个持久化投票副本**（默认 3 票，通过 `init-native --voters <1|3|5>` 生成清单，3/5 票组初始放置在独立主机上；5 票容忍 2 台故障并在健康多数派投票中优先选取最高任期 Leader）。第一项可用于优先发起选举，实际 Leader 由 Raft 决定。新增主机不自动获得投票权。默认 `placement=prefer_zone`，需要强制三个已知可用区时设置 `require_three_zones`。`dr.mode` 默认 `balanced`，也可显式设置 `strict`。主机地址、存储身份和角色须通过同一验证。恢复时递增代际，旧会话必须重新连接。
 
 ## 共识运行时
 
 `simpledb-consensus` 使用 raft-rs 0.7 和 Raft Engine 0.4。每台节点的 Meta 与 Data 使用独立的 Tokio 运行时、同步日志引擎和发送预算。投票、心跳与 ReadIndex 保留发送并发，快照单独限流。内部请求和响应绑定清单摘要、代际、发送及接收节点、路径和随机请求标识，用集群密钥做 HMAC-SHA256 认证。自 v2.5.2 起，防重放窗口扩展至完整双倍偏斜窗口（125 秒，未过偏斜窗口条目永不提前过期），按 `(from, nonce)` 均匀分布到 16 分片（总容量 1,048,576 条）消除单热节点误拒，且所有生产内部 RPC 严格拒绝尾随字节（`reject_trailing_bytes`）。HMAC 不提供内容保密，跨不可信网络须使用加密链路。认证密钥至少 32 字节，独立于 SQL 凭据。
 
-同一个日志引擎中每组只能有一个写入者。先同步写入日志、HardState 和必要的快照，再发送依赖持久化的回包，依次应用 Ready 与 LightReady。空记录、成员变更与业务命令都推进实际应用位置。未确认结果需要按请求身份查询。掉盘和校验错误会隔离副本，禁止截去损坏尾部后自行参选。快照和旧日志回收在同一批次完成，状态机可因备份仍需旧日志而拒绝检查点。自 v2.5.0 起，Data Raft 日志引擎默认开启 `prefill_for_recycle`（回收池上限 160 MiB、128 MiB 触发回收，可通过 `SIMPLEDB_RAFT_PREFILL_WAL=0` 关闭），减少写入热路径上的文件系统块分配抖动；Meta Raft 仍保持按需分配。自 v2.5.1 起，Raft Engine 默认启用 2 KiB WAL 批量压缩（`batch_compression_threshold`），并支持多 Data WAL 通道分片与 Balanced 模式错峰 L0 MemTable 冻结（各数据组按 `86%–114%` 错开阈值），进一步降低磁盘写入放大与刷盘毛刺。
+同一个日志引擎中每组只能有一个写入者。自 v2.6.0 起，底层 Raft 日志引擎抽象为可插拔零开销 `WalBackend` / `WalBatch` 边界（隔离 `raft-engine 0.4` 线程本地块缓存并封装同步 panic 永久围栏），且 `sync::Lane` 引入自适应 `fsync` EWMA 合批调度；同时正式退役过时的 `disk/exact.rs` 与 `driver/overlap.rs`。先同步写入日志、HardState 和必要的快照，再发送依赖持久化的回包，依次应用 Ready 与 LightReady。空记录、成员变更与业务命令都推进实际应用位置。未确认结果需要按请求身份查询。掉盘和校验错误会隔离副本，禁止截去损坏尾部后自行参选。快照和旧日志回收在同一批次完成，状态机可因备份仍需旧日志而拒绝检查点。自 v2.5.0 起，Data Raft 日志引擎默认开启 `prefill_for_recycle`（回收池上限 160 MiB、128 MiB 触发回收，可通过 `SIMPLEDB_RAFT_PREFILL_WAL=0` 关闭），减少写入热路径上的文件系统块分配抖动；Meta Raft 仍保持按需分配。自 v2.5.1 起，Raft Engine 默认启用 2 KiB WAL 批量压缩（`batch_compression_threshold`），并支持多 Data WAL 通道分片与 Balanced 模式错峰 L0 MemTable 冻结（各数据组按 `86%–114%` 错开阈值），进一步降低磁盘写入放大与刷盘毛刺。
 
 在 OrbStack 的 Ubuntu 中运行 `cargo test --locked -p simpledb-consensus`。三进程用例从独立目录启动，强杀 Leader 后向余下两票写入，截断日志，验证旧节点安装快照，并强杀整组三进程后核对前缀。其余用例覆盖投票成员替换、重复及迟到的追加消息、仅提交的 Ready、丢失多数、应用失败和刷盘失败。该测试使用小型确定性状态机，物理断电与跨机房延迟需另测。
 
@@ -209,9 +213,15 @@ DDL 协调者已登记变更但没有收到完整确认时，会按原作业 ID 
 
 每个数据组最多排队 128 个请求，按编码体积另限 32 MiB。每次验证至多 16 个互不冲突的请求，按顺序提交多条日志，逐条返回真实应用结果。同键冲突跨批重新验证；单行热点 `AtomicUpdate` 支持波内折叠并保持双在途推测流水线，同分片批量插入可打包为 `FastBatchWave` 单条 Raft 日志，并通过单锁 SST 范围裁剪（`any_live_key_exists`）快速校验单调主键不重复。无法确认提议结果时，后续验证先等待同任期屏障。写波合批会感知底层 `sync::Lane` 的刷盘状态：磁盘空闲时立即下发，磁盘正在 `fdatasync` 时继续聚合并在落盘完成微秒级唤醒。分区表的非唯一 `LOCAL` B-Tree 二级索引按尾部主键与基表行同位路由到同一数据组，批量写入与更新均走单分片 1PC 且 Range 分区精确等值扫描支持单分片短路。Leader 持有有效多数派租约且仅本地 apply 短暂落后时，线性化点查直接等待本地应用通知，无需退回跨节点 ReadIndex RTT；点查在遇到极短验证窗口时会微重试避让以保持无锁并发。Balanced 模式下异步 2PC 的后台 `Decide`、`Resolve` 与 `Complete` 步骤均采用合批提交并消除重复 `Plan::digest` 计算，在稳定写入负载下自适应合并增量 S3 切点（Strict 模式保持逐批即时发布语义）。客户端还可通过 `GET /v1/topology/routes` 获取分区与 Leader 路由提示（`simpledb-mysql-proxy` 默认启用）。批量 ReadIndex 只覆盖发起多数派确认前已经加入的请求。点查在其他键存在未决写时可使用单键证明，范围读取仍需整组证明。跨组只在同一个刷盘通道合并同步请求。M 与 D 不共用队列，刷盘失败不会提前返回成功。
 
-在原生 Multi-Raft 集群中，自 v2.5.6 起还进一步加固了核心安全与共识边界：`DataMachine` 写入强校验 `extract_tenant_id(k) == Some(tenant)` 阻断非租户命名空间写入；Raft 防重放缓存改为按发送方隔离配额与本地单调锚定水位（NTP 回拨安全）；多节点 JSON 倒排索引 `PathId` 通过共享 `jpath_seq/<tbl>/<idx>` MVCC 串行分配；Native `ALTER TABLE ... ADD/DROP/TRUNCATE PARTITION` 与多表原子 `RENAME TABLE` 完整维护 `GlobalTableMeta` 与 `PartitionSpec`。
+在原生 Multi-Raft 集群中，自 v2.5.6 起加固了核心安全与共识边界：`DataMachine` 写入强校验 `extract_tenant_id(k) == Some(tenant)` 阻断非租户命名空间写入；Raft 防重放缓存改为按发送方隔离配额与本地单调锚定水位（NTP 回拨安全）；多节点 JSON 倒排索引 `PathId` 通过共享 `jpath_seq/<tbl>/<idx>` MVCC 串行分配；Native `ALTER TABLE ... ADD/DROP/TRUNCATE PARTITION` 与多表原子 `RENAME TABLE` 完整维护 `GlobalTableMeta` 与 `PartitionSpec`。
 
-`SIMPLEDB_NATIVE_OPTIMIZATIONS` 控制原生读写路径的流水线优化开关。未设置该环境变量时默认启用生产推荐集合（`conditional,guarded,prepare,double,point,ready,lazy_refresh,seal_notify,read_reply,point_queue`）；显式设为空串 `SIMPLEDB_NATIVE_OPTIMIZATIONS=""` 可关闭全部优化。集群内各节点应使用相同构建和开关。依赖约束：`guarded` 依赖 `conditional`，`double` 依赖 `prepare`，`point_queue` 依赖 `point`，`ready_read_overlap` 依赖 `ready` 与 `point`，`overlap_commit_hint` 依赖 `ready_read_overlap`。`read_reply` 仅改变带上下文的读心跳应答传输，保持 Safe ReadIndex。回退到默认推荐配置时取消设置该变量，或设为空串关闭全部开关并逐节点重启，等副本重新就绪再继续。`trace` 会写额外诊断日志，吞吐对照请关闭它。
+自 v2.6.0 起，原生 Multi-Raft 集群进一步完成通用化与能力补齐：
+- **Meta `security_epoch` 租约与两阶段推送失效**：在保持跨节点密钥吊销、租户停用与 RBAC 变更即时生效的前提下，为 Auth/OIDC 流量、全部租户与非 Meta 节点解锁 0-RTT `allow_lazy` 快照/目录读取。
+- **单分片 `Mode::Strict` `FastWriteOp` 与 O(1) 桶标记回执**：在严格保持 S3 恢复证明语义下放开 Strict 模式单分片快速写入；交易回执升级为 O(1) 桶标记 UUIDv4 路由，无序 `LIMIT` 扫描改为几何步长波次。
+- **同位本地 `UNIQUE` B-Tree 与 JSON 倒排索引**：覆盖分区键的本地 `UNIQUE` B-Tree 索引与 JSON `Inverted` 索引与基表行同分片路由，并为含索引业务表解锁 `FastWrite` / `FastBatchInsert` 与原始字节级 `patch_encoded_row`。
+- **原生多租户删除与跨分片空间回收**：`DELETE /v1/admin/tenants/{slug}`（禁止删除内置 `default` 租户）现已完整支持原生 Multi-Raft 集群，自动执行全簇 `FenceTenant` 围栏与 2PC 收尾、Meta 原子目录清理（`Catalog::purge_tenant`）与 `security_epoch` 推进、全 Data Raft 组确定性 `Action::DropTenant` 复制（Strict 模式等待 S3 保护证明）以及 Compaction 物理空间回收。
+
+`SIMPLEDB_NATIVE_OPTIMIZATIONS` 控制原生读写路径的流水线优化开关。未设置该环境变量时默认启用 10 个生产稳定开关（`Optimizations::STABLE_FLAGS`：`conditional,guarded,prepare,double,point,ready,lazy_refresh,seal_notify,read_reply,point_queue`）；实验开关（`Optimizations::EXPERIMENTAL_FLAGS`：`preupload,shadow_cut`）默认关闭且显式开启时会打印启动告警；`ready_read_overlap` 与 `overlap_commit_hint` 已于 v2.6.0 正式退役（传入将报错拒绝）。显式设为空串 `SIMPLEDB_NATIVE_OPTIMIZATIONS=""` 可关闭全部优化。集群内各节点应使用相同构建和开关。依赖约束：`guarded` 依赖 `conditional`，`double` 依赖 `prepare`，`point_queue` 依赖 `point`。`read_reply` 仅改变带上下文的读心跳应答传输，保持 Safe ReadIndex。回退到默认推荐配置时取消设置该变量，或设为空串关闭全部开关并逐节点重启，等副本重新就绪再继续。`trace` 会写额外诊断日志，吞吐对照请关闭它。
 
 `SIMPLEDB_NATIVE_BASELINE` 可选逗号分隔的对照项。`write` 使用单批，`read` 使用逐次 ReadIndex，`sync` 独立刷盘，`clock` 逐次记录发号，`reader` 逐读登记，`round` 单独取得轮次，`strict` 取最小可发布闭包，`2pc` 关闭 Async Commit。`broadcast` 立即广播数据组的提交位置，`immediate` 关闭持续写入时的短暂收批等待，`separate_point` 将首个点查与单键读屏障拆开。默认均不设置。在相同流量下比较 Balanced 和 Strict 时，两边先固定 `2pc`。
 

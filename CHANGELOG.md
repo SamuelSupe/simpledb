@@ -8,6 +8,44 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [2.6.0] - 2027-01-01
+
+### Added
+
+- **Configurable 1 / 3 / 5 Raft Voters & Cluster Bootstrap CLI (`simpledb-common`, `simpledb-consensus`, `simpledb-catalog`, `simpledb-router`, `simpledb-server`, `simpledb-bin`)**:
+  - Replaced hardcoded 3-voter cluster layouts with configurable **1, 3, or 5** Raft voters per Meta and Data group, adding `simpledb cluster init-native --voters <1|3|5>` (with `--nodes`, `--streams`, `--dr-root`, `--require-three-zones`, `--strict`) and `simpledb cluster validate-native --voters <1|3|5>`.
+  - Disambiguated legacy bincode membership/disk decoders for seamless backward compatibility and updated 5-voter `majority()` health voting to select the highest-term leader.
+- **Native Multi-Raft Tenant Deletion & Cross-Shard Space Reclamation (`simpledb-storage`, `simpledb-catalog`, `simpledb-router`, `simpledb-server`)**:
+  - Implemented full cluster-wide `DELETE /v1/admin/tenants/{slug}` on Native Multi-Raft clusters (explicitly forbidding deletion of the built-in `default` tenant): pushes `FenceTenant` to evict caches, cancel active queries/index jobs, close dump sessions, and abort in-flight transactions across all nodes; settles in-flight 2PC state; atomically removes all tenant catalog slots (`Catalog::purge_tenant`) and bumps `security_epoch`; replicates deterministic `Action::DropTenant` across every Data Raft group (awaiting S3 recovery proof in `Mode::Strict` with retry/legacy-400/wave error isolation); invalidates `CellCoprCache` and locks; and physically reclaims dropped-tenant SST space during compaction.
+- **Co-Located Local `UNIQUE` B-Tree & JSON `Inverted` Indexes + Business-Table `FastWrite` (`simpledb-common`, `simpledb-sql`, `simpledb-router`)**:
+  - Extended partition co-location to local `UNIQUE` B-tree indexes (covering the partition key) and JSON `Inverted` secondary indexes, eliminating cross-shard 2PC on single-partition writes and exact-equality scans.
+  - Unlocked compiled `FastWrite`, `FastBatchInsert` (with wired batch scopes and exact semantic `changed` flag reporting), and raw-byte in-place `patch_encoded_row` updates for business tables carrying secondary, unique, and inverted indexes, and fixed partitioned `CREATE TABLE ... AS SELECT` (CTAS) routing.
+- **Wide-Table PAX v2, ZoneMaps & Expanded Vectorized Execution (`simpledb-storage`, `simpledb-sql`)**:
+  - Lifted SST v4.1 PAX v2 columnar layout width to **1,024 columns**, `BlockZoneMap` pruning to **64 columns**, and wide-table selection masks; added vectorized `Float64` expression evaluation (including mixed `Float64` `CASE`), vectorized division (`/`), and multi-column (`> 4` keys) vectorized `GROUP BY` alongside parallel `SessionTaskScope` execution and accurate fallback warnings.
+- **Unified Zero-Alloc `sql_lex`, AST `RouteTemplate` on `/v1/prepare` & Multi-Type/Composite Proxy Routing (`simpledb-common`, `simpledb-sql`, `simpledb-server`, `simpledb-router`, `simpledb-mysql-proxy`)**:
+  - Unified SQL lexing across server and proxy on zero-allocation `simpledb_common::sql_lex`; extended `POST /v1/prepare` to return AST-derived `route_template` (`RouteTemplate`) alongside column metadata.
+  - Upgraded `GET /v1/topology/routes` and `simpledb-mysql-proxy` `route_cache` to emit and evaluate multi-type (`Int64`, `UInt64`, collation-normalized `String`, `Bytes`, `Date`, `Timestamp`, `Decimal`, `Bool`) and composite partition-leader routing hints across `HASH`, `KEY`, `RANGE`, `RANGE COLUMNS`, and `LIST` / `LIST COLUMNS`.
+- **Meta `security_epoch` Lease & 2-Phase Push Invalidation (`simpledb-catalog`, `simpledb-router`, `simpledb-server`)**:
+  - Added a Meta `security_epoch` lease with 2-phase push invalidation (linearizing peer lease recording before snapshot and guarding expiry marks with `grant_seq`), unlocking 0-RTT `allow_lazy` catalog/snapshot reads for Auth/OIDC traffic, all tenants, and non-Meta nodes while preserving immediate cross-node key revocation, tenant suspension, and RBAC enforcement.
+- **`WalBackend` Trait Boundary & `Mode::Strict` Single-Shard `FastWriteOp` (`simpledb-consensus`, `simpledb-storage`, `simpledb-router`, `simpledb-server`)**:
+  - Isolated Raft log storage (`raft-engine 0.4` TLS block-cache pinning and panic containment/fencing) behind a zero-overhead `WalBackend` / `WalBatch` trait boundary, and unlocked single-shard `FastWriteOp` in `Mode::Strict` while preserving S3 recovery-proof durability guarantees.
+
+### Changed
+
+- **Full Distributed OLAP Optimizer Generalization (`simpledb-storage`, `simpledb-sql`, `simpledb-router`)**:
+  - Added online SST row-count estimation, general correlated scalar subquery decorrelation & outer-to-inner join simplification, and general eager join partial aggregation.
+  - Generalized `PeerGroups`, CSE scan/aggregation reuse (`group_reuse`), DP join ordering, `RuntimeFilter` chain pushdown, and composable `CompoundPlan`, retiring 7 legacy ad-hoc TPC-H pattern matchers (`bounded_cycle`, `carry_sum`, `try_peer_groups`, `restrict_groups`, `outer_count`, `grouped_counts`, and hardcoded `estimate_leaf_join_cost`).
+- **Native Runtime Performance, Cleanup & Fairness (`simpledb-consensus`, `simpledb-txn`, `simpledb-router`, `simpledb-server`)**:
+  - Replaced receipt routing scans with **O(1) bucket-tagged UUIDv4 receipts** and added geometric unordered `LIMIT` scan waves.
+  - Added adaptive `fsync` EWMA batching in `sync::Lane` and generalized per-tenant sharded atomic quota leasing and RW snapshot tracking in `TxnManager`.
+  - Fully retired `ready_read_overlap`, `overlap_commit_hint`, `driver/overlap.rs`, and `disk/exact.rs`, explicitly classifying `Optimizations::STABLE_FLAGS` vs `EXPERIMENTAL_FLAGS` (`preupload`, `shadow_cut`).
+
+### Fixed
+
+- **SQL Semantics Honesty & Batch-Transaction Prefetch (`simpledb-sql`)**:
+  - Wired `div_precision_increment`, `ERROR_FOR_DIVISION_BY_ZERO`, `lock_wait_timeout`, honest `Note(1235)` unsupported-option warnings, and batch-transaction PK prefetch.
+  - Verified across **1,048 passed, 0 failed** tests across all 13 workspace crates / 86 targets in OrbStack Linux (`clippy --workspace --all-targets -- -D warnings` clean).
+
 ## [2.5.6] - 2026-12-30
 
 ### Security & Stability

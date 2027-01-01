@@ -6,7 +6,7 @@
 
 *Written in Rust (Edition 2024) · Zero External Coordinators (No etcd) · Multi-Cloud Object-Storage LSM · Native Multi-Raft Consensus · Horizontal Partitioning & Percolator 2PC/Async Commit · True CBO MySQL-Dialect SQL · RBAC & OIDC SSO · Embedded Studio UI*
 
-[![Release](https://img.shields.io/badge/release-v2.5.6-blue?style=flat-square&logo=github)](https://github.com/SamuelSupe/simpledb/releases/tag/v2.5.6)
+[![Release](https://img.shields.io/badge/release-v2.6.0-blue?style=flat-square&logo=github)](https://github.com/SamuelSupe/simpledb/releases/tag/v2.6.0)
 [![CI](https://img.shields.io/github/actions/workflow/status/SamuelSupe/simpledb/ci.yml?style=flat-square&logo=githubactions&label=CI)](https://github.com/SamuelSupe/simpledb/actions/workflows/ci.yml)
 [![Rust](https://img.shields.io/badge/Rust-Edition%202024-orange?style=flat-square&logo=rust)](https://www.rust-lang.org/)
 [![Storage](https://img.shields.io/badge/Storage-S3%20%7C%20GCS%20%7C%20Azure%20%7C%20OSS%20%7C%20R2%20(OpenDAL)-2ea44f?style=flat-square)](https://opendal.apache.org/)
@@ -23,13 +23,13 @@
 **SimpleDB** is a cloud-native, multi-tenant MySQL-compatible OLTP SQL & JSONB database built from the ground up in Rust. One unified `simpledb` binary supports two clean deployment modes with **zero external coordinator dependencies (no etcd, no separate router or TSO daemon)**:
 
 1. **Single-Node Mode (`simpledb standalone` / `simpledb primary`)** — Direct single-process server backed by `memory://`, `file://`, or multi-cloud object storage (`s3://`, `gs://`, `azblob://`, `oss://`, `r2://`) via [Apache OpenDAL](https://opendal.apache.org/), with full MVCC ACID transactions, SQL Workbench (**SimpleDB Studio** at `/ui`), logical `dump`/`load`, and offline streaming PITR.
-2. **Native Multi-Raft Mode (`simpledb server` + `simpledb cluster`)** — Distributed N-node peer-to-peer cluster where each node runs a fused server hosting Meta and Data Raft groups (3 persistent voters per group on `raft-rs` + Raft Engine), providing horizontal table partitioning (`HASH` / `KEY` / `RANGE` / `RANGE COLUMNS` / `LIST`), cross-shard Percolator 2PC & 1-RTT Async Commit, Data-group Raft Leader coordinated distributed row locking, transparent distributed SQL, online membership changes & rolling upgrades, and S3 disaster recovery (`balanced` async backup or `strict` zero-loss S3 protection).
+2. **Native Multi-Raft Mode (`simpledb server` + `simpledb cluster`)** — Distributed N-node peer-to-peer cluster where each node runs a fused server hosting Meta and Data Raft groups (configurable **1, 3, or 5** persistent voters per group on `raft-rs` + pluggable `WalBackend` / Raft Engine), providing horizontal table partitioning (`HASH` / `KEY` / `RANGE` / `RANGE COLUMNS` / `LIST`), cross-shard Percolator 2PC & 1-RTT Async Commit, Data-group Raft Leader coordinated distributed row locking, Native tenant deletion & cross-shard space reclamation, transparent distributed SQL, online membership changes & rolling upgrades, and S3 disaster recovery (`balanced` async backup or `strict` zero-loss S3 protection).
 
 ---
 
 ## ✨ Highlights
 
-**New in [v2.5.6](https://github.com/SamuelSupe/simpledb/releases/tag/v2.5.6)** · [Full-stack security & stability hardening (60 verified fixes)](CHANGELOG.md#256---2026-12-30) · [Three-node benchmarks](https://samuelsupe.github.io/simpledb/en/docs/benchmark.html) · [Multi-Raft architecture](https://samuelsupe.github.io/simpledb/en/docs/cluster.html#part-12)
+**New in [v2.6.0](https://github.com/SamuelSupe/simpledb/releases/tag/v2.6.0)** · [Architectural generalization, 1/3/5-voter Raft, Native tenant drop & wide-table HTAP](CHANGELOG.md#260---2027-01-01) · [Three-node benchmarks](https://samuelsupe.github.io/simpledb/en/docs/benchmark.html) · [Multi-Raft architecture](https://samuelsupe.github.io/simpledb/en/docs/cluster.html#part-12)
 
 <table>
   <tr>
@@ -37,7 +37,7 @@
       <h3>🧱 Multi-Cloud LSM Storage &amp; SST v4.1 PAX</h3>
       <ul>
         <li><b>Native Multi-Cloud Object Storage (OpenDAL 0.59)</b>: <code>s3://</code> (AWS S3 / MinIO), <code>gs://</code> (GCS), <code>azblob://</code> (Azure Blob), <code>oss://</code> (Alibaba OSS), <code>r2://</code> (Cloudflare R2), <code>file://</code>, and <code>memory://</code>.</li>
-        <li><b>Multi-Level Leveled Compaction</b> (<code>L0 → L4</code>) with <b>Compaction I/O Rate Limiting</b> (<code>CompactionIoLimiter</code>), SST v4.1 PAX v2 columnar blocks with <code>BlockZoneMap</code> pruning, and bottommost tombstone &amp; idempotency GC.</li>
+        <li><b>Multi-Level Leveled Compaction</b> (<code>L0 → L4</code>) with <b>Compaction I/O Rate Limiting</b> (<code>CompactionIoLimiter</code>), wide-table SST v4.1 PAX v2 columnar blocks (up to <b>1,024 columns</b>) with <b>64-column</b> <code>BlockZoneMap</code> pruning, vectorized <code>Float64</code> / division / multi-key <code>GROUP BY</code>, and bottommost tombstone, dropped-tenant &amp; idempotency GC.</li>
         <li><b>Block-Streaming K-Way Merge (Fwd &amp; Rev)</b> with lazy block Range-Gets, <code>O(LIMIT)</code> early stop, and <b>O(1)-memory streaming PITR</b>.</li>
         <li><b>Early Lock Release (ELR) &amp; Pipelined Group Commit</b> with strict <code>X-DB-Durable-LSN</code> watermarks and tiered L1 + sharded L2 disk cache.</li>
       </ul>
@@ -45,9 +45,9 @@
     <td width="50%" valign="top">
       <h3>🔒 Native Multi-Raft &amp; Cross-Shard Percolator 2PC</h3>
       <ul>
-        <li><b>Zero External Coordinator</b>: Native Meta Raft group (catalog, placement, TSO windows, GC floor, membership) + Data Raft groups (per-stream durable logs and LSM engines) inside one unified binary.</li>
+        <li><b>Zero External Coordinator &amp; Configurable 1/3/5 Voters</b>: Native Meta Raft group (catalog, placement, TSO windows, GC floor, membership) + Data Raft groups (pluggable <code>WalBackend</code>, adaptive <code>fsync</code> EWMA batching, LSM engines) with <b>1, 3, or 5</b> configurable voters per group (<code>init-native --voters</code>), Meta <code>security_epoch</code> lease + 2-phase push invalidation (0-RTT <code>allow_lazy</code> for Auth/OIDC, all tenants &amp; non-Meta nodes), and Native Multi-Raft tenant deletion &amp; cross-shard space reclamation.</li>
         <li><b>Isolation, Distributed Locking &amp; Deadlock Semantics</b>: <code>ReadCommitted</code>, <code>RepeatableRead</code> (default), and <code>StrictSnapshot</code> (reported as <code>STRICT-SNAPSHOT</code>, never disguised as <code>SERIALIZABLE</code>, which is explicitly rejected with <code>ERR 1235</code>) with unified per-key conflict baselines across single-node and cross-node paths, Data-group Raft Leader coordinated row locking over internal-only peer RPC with automatic lease renewal and fail-closed routing (<code>FOR UPDATE</code> / <code>FOR SHARE</code> / <code>LOCK IN SHARE MODE</code> / <code>NOWAIT</code> / <code>SKIP LOCKED</code>), and InnoDB-compatible full-transaction rollback on deadlock (<code>ERR 1213</code>).</li>
-        <li><b>Cross-Shard 2PC &amp; 1PC Fast Path</b>: Monotonic HLC Global TSO (<code>simpledb-tso</code>), single-shard 1PC, <code>FastBatchWave</code> &amp; hot-key folded <code>sync::Lane</code>-aligned wave batching, 2 KiB WAL batch compression, leader-lease lock-free point reads, cross-shard Percolator 2PC / Async Commit with batched <code>Decide</code>/<code>Complete</code> waves, atomic receipts (<code>GET /v1/tx/status/{tx_id}</code> &amp; <code>POST /v1/recovery/lookup</code>), and orphan lock recovery.</li>
+        <li><b>Cross-Shard 2PC &amp; 1PC Fast Path</b>: Monotonic HLC Global TSO (<code>simpledb-tso</code>), single-shard 1PC (including <code>Mode::Strict</code> <code>FastWriteOp</code>), <code>FastBatchWave</code> &amp; hot-key folded <code>sync::Lane</code>-aligned wave batching, 2 KiB WAL batch compression, leader-lease lock-free point reads, cross-shard Percolator 2PC / Async Commit with batched <code>Decide</code>/<code>Complete</code> waves, O(1) bucket-tagged UUIDv4 receipts (<code>GET /v1/tx/status/{tx_id}</code> &amp; <code>POST /v1/recovery/lookup</code>), and orphan lock recovery.</li>
         <li><b>S3 Disaster Recovery (<code>balanced</code> &amp; <code>strict</code>)</b>: Verifiable S3 baselines, incremental archive chains, and full cluster rebuild from S3 alone without surviving local disks.</li>
       </ul>
     </td>
@@ -56,7 +56,7 @@
     <td width="50%" valign="top">
       <h3>⚡ True CBO, Distributed SQL &amp; JSONB Engine</h3>
       <ul>
-        <li><b>Transparent Global SQL &amp; Partitioning</b>: <code>HASH</code>/<code>KEY</code>/<code>RANGE</code>/multi-column <code>RANGE COLUMNS</code>/<code>LIST</code> partitioning (up to 8,192 partitions per table) with partitioned <code>AUTO_INCREMENT</code> and <code>ADD</code>/<code>DROP</code>/<code>TRUNCATE PARTITION</code>, partition pruning, co-located <code>LOCAL</code> secondary B-tree indexes with single-shard <code>LIMIT</code> short-circuiting, batched <code>IN (...)</code> point-read pushdown, two-stage distributed aggregations (<code>COUNT</code>/<code>SUM</code>/<code>AVG</code>/<code>MIN</code>/<code>MAX</code>/<code>BIT_*</code>/<code>GROUP BY</code>/<code>HAVING</code>), compact star-schema broadcast joins, distributed <code>DISTINCT</code>/<code>ORDER BY</code>/<code>LIMIT</code>/<code>OFFSET</code>, colocated &amp; shuffle <code>JOIN</code>s, unified read fallback for complex partitioned queries, and <code>EXPLAIN DISTRIBUTED</code>.</li>
+        <li><b>Transparent Global SQL, Co-Located Indexes &amp; General OLAP Optimizer</b>: <code>HASH</code>/<code>KEY</code>/<code>RANGE</code>/multi-column <code>RANGE COLUMNS</code>/<code>LIST</code> partitioning (up to 8,192 partitions per table) with partitioned <code>AUTO_INCREMENT</code> and <code>ADD</code>/<code>DROP</code>/<code>TRUNCATE PARTITION</code>, partition pruning, co-located <code>LOCAL</code> non-unique &amp; <code>UNIQUE</code> B-tree and JSON <code>Inverted</code> indexes with business-table <code>FastWrite</code> / raw-byte <code>patch_encoded_row</code>, batched <code>IN (...)</code> point-read pushdown, generalized distributed OLAP optimizer (online SST row-count estimation, DP join ordering, CSE scan/agg reuse, <code>RuntimeFilter</code> chain pushdown, scalar decorrelation, composable <code>CompoundPlan</code>, two-stage aggregations &amp; eager partial agg), unified read fallback, and <code>EXPLAIN DISTRIBUTED</code>.</li>
         <li><b>Table Statistics &amp; True CBO</b>: <code>ANALYZE TABLE</code> + background auto-sampling (NDV, MCV, 32-bucket histograms), cost-based multi-index selection, index hints (<code>USE</code>/<code>FORCE</code>/<code>IGNORE INDEX</code>) &amp; <code>INVISIBLE</code> indexes, covering index scans, and <b>Hash Join / Merge Join / INLJ</b> selection.</li>
         <li><b>MySQL 8.0 / 8.4 SQL &amp; Metadata Parity</b>: Unified <code>8.4.4-SimpleDB-...</code> version, CLDR 30.0.3 / MySQL 8.4 multi-level UCA 9.0.0 (<code>utf8mb4_0900_ai_ci</code>/<code>as_ci</code>/<code>as_cs</code>), distinct <code>utf8mb3_*</code> &amp; official <code>latin1_*</code> collations (default <code>utf8mb4_general_ci</code>) with strict <code>COLLATE</code> validation, full ~597 IANA time zones (<code>chrono-tz</code>) with historical DST &amp; host <code>SYSTEM</code>, <code>DECIMAL(65,30)</code> &amp; numeric <code>TIME(fsp)</code>, MySQL coercion &amp; left-to-right <code>UPDATE</code>/<code>ODKU</code>, <code>LATERAL</code> &amp; <code>JSON_TABLE</code>, correlated subquery unnesting, clean MySQL <code>SIGNAL SQLSTATE</code> triggers with <code>IF</code>/<code>ELSEIF</code>, <b>24 standard MySQL 8.0/8.4 <code>INFORMATION_SCHEMA</code> tables</b> (plus <code>statement_stats</code>), exact MySQL 8.0 <code>SHOW</code> schemas, and AST/Schema-Binder Prepared Statements with RBAC checks.</li>
         <li><b>Semi-Structured JSONB &amp; Compiled Fast Paths</b>: Compiled OLTP point paths, covering JSON inverted &amp; multi-valued indexes, compiled JSON Schema <code>CHECK</code>, recursive CTEs, window functions, FKs, views &amp; triggers.</li>
@@ -236,7 +236,7 @@ See [**Multi-Raft Cluster Architecture & Operations**](docs/NATIVE_CLUSTER.md) f
 SimpleDB ships with a multi-stage [`Dockerfile`](Dockerfile) and production Kubernetes StatefulSet manifests and automation tooling under [`deploy/native/k8s/`](deploy/native/k8s/):
 
 ```bash
-docker build -t simpledb:v2.5.6 .
+docker build -t simpledb:v2.6.0 .
 ```
 
 Publish the image to a registry your cluster can reach and replace the example image reference in the [MySQL proxy manifest](deploy/native/k8s/mysql-proxy.yaml) with your image digest.
@@ -308,7 +308,9 @@ Every SDK ships with **zero third-party runtime dependencies** and supports caus
 | `X-SimpleDB-Tx-Id` / `GET /v1/tx/status/{tx_id}` · `POST /v1/recovery/lookup` | Atomic transaction receipt ID, commit-outcome reconciliation, and cross-generation receipt lookup |
 | `X-Tx-Id` / `Idempotency-Key` | Transaction token & exactly-once write replay key |
 | `X-DB-Timeout-Ms` | Per-request SQL execution timeout in milliseconds (also supported via `timeout_ms` or `/*+ MAX_EXECUTION_TIME(N) */`) |
-| `POST /v1/prepare` · `POST /v1/execute` | AST + Schema-Binder Prepared Statement cache with prepare-time RBAC checks (`GET /v1/prepare`, `DELETE /v1/prepare/{stmt_id}`) and configurable request body limits (`ServerOptions.max_query_body_bytes` / `max_compressed_body_bytes`) |
+| `POST /v1/prepare` · `POST /v1/execute` | AST + Schema-Binder Prepared Statement cache with prepare-time RBAC checks and AST `route_template` hints (`GET /v1/prepare`, `DELETE /v1/prepare/{stmt_id}`) and configurable request body limits (`ServerOptions.max_query_body_bytes` / `max_compressed_body_bytes`) |
+| `GET /v1/topology/routes` | Multi-type and composite partition-leader routing hints for direct client and MySQL proxy single-partition dispatch |
+| `DELETE /v1/admin/tenants/{slug}` | Safely delete a tenant across single-node or Native Multi-Raft clusters (cluster-wide fencing, atomic catalog purge, `Action::DropTenant` &amp; cross-shard compaction space reclamation) |
 | `GET /v1/auth/oidc/config` · `GET /v1/auth/me` | OIDC discovery config for Studio SSO & authenticated principal / RBAC roles inspection |
 | `GET/POST/DELETE /v1/admin/tenants/{slug}/roles` | Custom per-tenant DB/table RBAC role management |
 | `POST /v1/dump/sessions` · `.../scan` · `DELETE` | Pinned-snapshot, primary-key/`_rowid` budgeted paginated logical dump sessions on single-node and Native Multi-Raft nodes (including partitioned tables with `PARTITION BY` DDL; bounded memory under default 64 MiB quota) |

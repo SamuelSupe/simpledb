@@ -2,8 +2,8 @@
   "openapi": "3.1.0",
   "info": {
     "title": "SimpleDB HTTP/2 SQL API",
-    "version": "2.5.6",
-    "description": "Cloud-native multi-tenant MySQL 8.0/8.4-compatible OLTP & semi-structured JSON database over HTTP/2 JSON and lossless SDB3/SDM2 binary framing supporting Single-Node and Native Multi-Raft distributed deployments with zero external coordinators (no etcd), multi-cloud object-storage MVCC LSM (S3/GCS/Azure/OSS/R2) with SST v4.1 PAX, horizontal table partitioning (HASH/KEY/RANGE/RANGE COLUMNS/LIST up to 8,192 partitions), native cross-shard Percolator 2PC & Async Commit, Data-group Raft Leader distributed row locking, AST/Schema-Binder /v1/prepare with RBAC, structured ErrorBody.kind & X-SimpleDB-Error-Kind responses, true CBO, fine-grained RBAC & OIDC/JWT SSO, Read-Your-Writes LSN consistency, online DDL, and PITR."
+    "version": "2.6.0",
+    "description": "Cloud-native multi-tenant MySQL 8.0/8.4-compatible OLTP & semi-structured JSON database over HTTP/2 JSON and lossless SDB3/SDM2 binary framing supporting Single-Node and Native Multi-Raft distributed deployments with zero external coordinators (no etcd), configurable 1/3/5 Raft voters, multi-cloud object-storage MVCC LSM (S3/GCS/Azure/OSS/R2) with wide-table SST v4.1 PAX v2 (1,024 cols / 64-col ZoneMap), horizontal table partitioning (HASH/KEY/RANGE/RANGE COLUMNS/LIST up to 8,192 partitions) with co-located local UNIQUE B-tree & JSON Inverted indexes, native cross-shard Percolator 2PC & Async Commit, Data-group Raft Leader distributed row locking, Native Multi-Raft tenant deletion & space reclamation, AST/Schema-Binder /v1/prepare with RBAC & route_template, multi-type/composite /v1/topology/routes, structured ErrorBody.kind & X-SimpleDB-Error-Kind responses, generalized distributed OLAP CBO, fine-grained RBAC & OIDC/JWT SSO with security_epoch 0-RTT leases, Read-Your-Writes LSN consistency, online DDL, and PITR."
   },
   "servers": [
     { "url": "/", "description": "Current SimpleDB Server (Standalone or Multi-Raft Node)" }
@@ -142,8 +142,9 @@
       "post": {
         "tags": ["Prepared Statements"],
         "summary": "Prepare and cache a parameterized SQL statement on the server",
+        "description": "Parses and binds the SQL statement via the AST + Schema Binder with prepare-time RBAC and table/column validation, returning stmt_id, param_count, ColumnMeta metadata, and an optional AST-derived route_template for direct partition-leader proxy routing.",
         "security": [{ "TenantApiKey": [] }],
-        "responses": { "201": { "description": "Prepared statement metadata and stmt_id" } }
+        "responses": { "201": { "description": "Prepared statement metadata, optional AST route_template, and stmt_id" } }
       }
     },
     "/v1/prepare/{stmt_id}": {
@@ -199,6 +200,15 @@
             }
           }
         }
+      }
+    },
+    "/v1/topology/routes": {
+      "get": {
+        "tags": ["Multi-Raft"],
+        "summary": "Return RBAC-filtered multi-type and composite partition-leader routing hints for Native Multi-Raft clusters",
+        "description": "Exposes current cluster node SQL URLs and per-table partition routing metadata (HASH, KEY, RANGE, RANGE COLUMNS, LIST / LIST COLUMNS across Int64, UInt64, collation-normalized String, Bytes, Date, Timestamp, Decimal, and Bool key types) so clients and simpledb-mysql-proxy can dispatch single-partition reads, writes, and prepared statements directly to the owning Raft leader.",
+        "security": [{ "TenantApiKey": [] }],
+        "responses": { "200": { "description": "Cluster route hints" } }
       }
     },
     "/v1/recovery/lookup": {
@@ -363,7 +373,7 @@
     "/v1/admin/tenants/{slug}": {
       "get": { "tags": ["Admin"], "summary": "Get tenant metadata & storage usage", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "Tenant detail" } } },
       "patch": { "tags": ["Admin"], "summary": "Update tenant status or quotas", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "Updated" } } },
-      "delete": { "tags": ["Admin"], "summary": "Soft-delete and reclaim tenant data", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "Deleted" } } }
+      "delete": { "tags": ["Admin"], "summary": "Delete a tenant and reclaim space (Single-Node & Native Multi-Raft)", "description": "Forbids deleting the built-in default tenant. On Native Multi-Raft clusters, fences active queries/sessions/transactions cluster-wide (FenceTenant), purges all tenant catalog slots atomically while advancing security_epoch, replicates Action::DropTenant across all Data Raft groups (awaiting S3 proof in Mode::Strict), invalidates caches/locks, and reclaims SST space during compaction.", "security": [{ "AdminToken": [] }], "responses": { "200": { "description": "Deleted" }, "403": { "description": "Cannot delete built-in default tenant" } } }
     },
     "/v1/admin/tenants/{slug}/keys": {
       "post": { "tags": ["Admin"], "summary": "Issue a scoped API key (optional rbac_roles and DB/table grants)", "security": [{ "AdminToken": [] }], "responses": { "201": { "description": "Issued key" } } }
