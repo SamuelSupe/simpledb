@@ -685,11 +685,22 @@ impl Cluster {
             None
         };
         let quiet = matches!(action, Action::Seal(_));
+        let drop_tenant_id = match &action {
+            Action::DropTenant { tenant, .. } => Some(*tenant),
+            _ => None,
+        };
         let cmd = slot.machine.command(term, action);
         let outcome = slot.ordered(peer, encode(&cmd)?, &mut seen).await;
         slot.pipeline.retain_unknown(&outcome, reservation);
         let receipt = outcome?;
         let result = decode::<DbResult<ResultData>>(&receipt.result)??;
+        if let Some(tid) = drop_tenant_id {
+            let _ = self.lock_service.evict_tenant_group(id, tid);
+            self.data.copr_cache.invalidate_tenant(tid);
+            if self.spec.dr.mode == simpledb_common::native::Mode::Strict {
+                self.wake_strict_publisher();
+            }
+        }
         if quiet && slot.machine.needs_freeze() && !slot.machine.waiting_for_publication(u64::MAX) {
             // The next round is not admitted yet. Freeze at this naturally
             // drained boundary so steady prewrites cannot starve a flush.
@@ -1602,6 +1613,266 @@ impl Cluster {
             Reply::Data(DataReply::Applied(v)) => Ok(v),
             _ => Err(crate::cor_err("unexpected data write reply")),
         }
+    }
+
+    pub fn local_tenant_storage_bytes(&self, tid: simpledb_common::TenantId) -> u64 {
+        self.data
+            .slots
+            .read()
+            .values()
+            .fold(0u64, |acc, s| acc.saturating_add(s.machine.tenant_storage_bytes(tid)))
+    }
+
+    pub fn local_all_tenant_storage_bytes(
+        &self,
+    ) -> std::collections::HashMap<simpledb_common::TenantId, u64> {
+        let mut totals = std::collections::HashMap::new();
+        for s in self.data.slots.read().values() {
+            for (tid, bytes) in s.machine.all_tenant_storage_bytes() {
+                let e = totals.entry(tid).or_insert(0u64);
+                *e = e.saturating_add(bytes);
+            }
+        }
+        totals
+    }
+
+    /// Deterministically purge `tenant` on Data Raft group `group` at `(ts, round)`.
+    /// In `Mode::Strict`, waits until an S3 Strict archive proof covers the committed
+    /// `Action::DropTenant` Raft position before returning.
+    pub async fn drop_tenant_group(
+        &self,
+        group: u64,
+        tenant: simpledb_common::TenantId,
+        ts: u64,
+        round: u64,
+    ) -> DbResult<Position> {
+        if tenant == 0 || tenant == simpledb_common::DEFAULT_TENANT_ID {
+            return Err(DbError::Forbidden(
+                "cannot drop built-in default tenant".into(),
+            ));
+        }
+        let ResultData::DroppedTenant { at, .. } = self
+            .write_group(group, Action::DropTenant { tenant, ts, round })
+            .await?
+        else {
+            return Err(crate::cor_err("unexpected drop_tenant_group reply"));
+        };
+        if self.spec.dr.mode == simpledb_common::native::Mode::Strict {
+            let proof = self
+                .wait_strict_protected(at, round, Duration::from_secs(15))
+                .await?;
+            // Ensure the shard leader has exposed the archived drop before returning.
+            let DataReply::Progress(_, f) = self.read_group(group, DataRead::Progress).await?
+            else {
+                return Err(crate::cor_err("unexpected progress reply"));
+            };
+            if f.protected_index < at.index && f.publication <= proof.sequence {
+                let _ = self.write_group(group, Action::Protect(proof)).await;
+            }
+        }
+        Ok(at)
+    }
+
+    /// Coordinate cluster-wide tenant fencing, in-flight 2PC settlement, and deterministic
+    /// `Action::DropTenant` fan-out across all active Data Raft groups.
+    pub async fn drop_tenant_all_groups(&self, tenant: simpledb_common::TenantId) -> DbResult<u64> {
+        use futures::{StreamExt, TryStreamExt, stream};
+        use simpledb_storage::engine::native::transaction::{Protocol, Status};
+
+        if tenant == 0 || tenant == simpledb_common::DEFAULT_TENANT_ID {
+            return Err(DbError::Forbidden(
+                "cannot drop built-in default tenant".into(),
+            ));
+        }
+        // 1. Immediately fence active sessions, queries, txns, distributed row locks, and
+        //    coprocessor cache entries for `tenant` across all cluster nodes (including non-Meta).
+        self.broadcast_fence_tenant(tenant).await;
+
+        let group_ids: Vec<u64> = self.spec.groups().skip(1).map(|g| g.id).collect();
+        // 2. Settle any unfinished 2PC transactions belonging to `tenant` before dropping shards
+        //    so cross-shard DR archive audits never observe half-settled tenant transactions.
+        let pending = stream::iter(group_ids.clone())
+            .map(|g| async move {
+                match self.read_group(g, DataRead::Unfinished).await? {
+                    DataReply::Unfinished(v) => Ok::<_, DbError>(v),
+                    _ => Err(crate::cor_err("unexpected unfinished reply")),
+                }
+            })
+            .buffer_unordered(16)
+            .try_collect::<Vec<_>>()
+            .await?;
+        let tenant_jobs: BTreeMap<Uuid, Status> = pending
+            .into_iter()
+            .flatten()
+            .filter(|s| s.plan().tenant == tenant)
+            .map(|s| (s.plan().id, s))
+            .collect();
+        if !tenant_jobs.is_empty() {
+            stream::iter(tenant_jobs.into_values())
+                .map(|s| async move {
+                    let v = match s {
+                        Status::Final { verdict, .. } => verdict,
+                        Status::Prepared(p, _) if p.protocol == Protocol::AsyncOneRtt => {
+                            self.settle_async_1rtt(&p, true).await?
+                        }
+                        Status::Prepared(p, w) => self.abort_with_witness(&p, Some(&w)).await?,
+                    };
+                    self.complete_secondaries(&v).await
+                })
+                .buffer_unordered(16)
+                .try_collect::<Vec<_>>()
+                .await?;
+        }
+
+        // 3. Fan out `Action::DropTenant` across every Data Raft group, retrying cleanly on
+        //    concurrent round seals or shard timestamp advances.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        let drop_timestamps: Vec<u64> = stream::iter(group_ids)
+            .map(|gid| async move {
+                let mut backoff = Duration::from_millis(15);
+                loop {
+                    let DataReply::Progress(_, f) =
+                        self.read_group(gid, DataRead::Progress).await?
+                    else {
+                        return Err(crate::cor_err("unexpected progress reply"));
+                    };
+                    if f.closing.is_some() {
+                        if tokio::time::Instant::now() >= deadline {
+                            return Err(crate::busy_err(
+                                "waiting for closing round before tenant drop",
+                            ));
+                        }
+                        tokio::time::sleep(backoff).await;
+                        backoff = (backoff * 2).min(Duration::from_millis(150));
+                        continue;
+                    }
+                    let floor = f.timestamp.max(f.read_floor).max(f.gc);
+                    let ticket = self
+                        .timestamp(super::Demand {
+                            floor,
+                            ..Default::default()
+                        })
+                        .await?;
+                    if ticket.sealing || ticket.round != f.round {
+                        if tokio::time::Instant::now() >= deadline {
+                            return Err(crate::busy_err(
+                                "waiting for active recovery round before tenant drop",
+                            ));
+                        }
+                        tokio::time::sleep(backoff).await;
+                        backoff = (backoff * 2).min(Duration::from_millis(150));
+                        continue;
+                    }
+                    let drop_ts = ticket.guard.next_commit(ticket.first.max(f.timestamp))?;
+                    if f.clock
+                        .is_some_and(|c| c.next_commit(drop_ts.saturating_sub(1)).is_err())
+                    {
+                        let _ = self
+                            .write_group(
+                                gid,
+                                Action::ReadFloor {
+                                    proof: ticket.guard,
+                                    observed: 0,
+                                },
+                            )
+                            .await;
+                    }
+                    match self.drop_tenant_group(gid, tenant, drop_ts, ticket.round).await {
+                        Ok(_) => return Ok::<_, DbError>(drop_ts),
+                        Err(e)
+                            if (matches!(
+                                &e,
+                                DbError::ServerBusy(_)
+                                    | DbError::WriteConflict(_)
+                                    | DbError::WriterFenced
+                            )) && tokio::time::Instant::now() < deadline =>
+                        {
+                            tracing::debug!(group = gid, tenant, %e, "retrying drop_tenant_group");
+                            tokio::time::sleep(backoff).await;
+                            backoff = (backoff * 2).min(Duration::from_millis(150));
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+            })
+            .buffer_unordered(16)
+            .try_collect()
+            .await?;
+
+        let max_drop_ts = drop_timestamps.into_iter().max().unwrap_or(0);
+        if max_drop_ts > self.max_known_m_ts().saturating_add(1) {
+            let _ = self
+                .timestamp(super::Demand {
+                    floor: max_drop_ts,
+                    ..Default::default()
+                })
+                .await;
+        }
+        Ok(max_drop_ts)
+    }
+
+    /// Trigger a freeze + flush on every Data Raft group that currently has un-flushed entries
+    /// in its active MemTable, waiting until each frozen MemTable is installed as an L0 SST.
+    pub async fn flush_all_groups(&self) -> DbResult<()> {
+        use futures::{StreamExt, TryStreamExt, stream};
+
+        let group_ids: Vec<u64> = self.spec.groups().skip(1).map(|g| g.id).collect();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        stream::iter(group_ids)
+            .map(|gid| async move {
+                let target_manifest = loop {
+                    let DataReply::Progress(_, f) =
+                        self.read_group(gid, DataRead::Progress).await?
+                    else {
+                        return Err(crate::cor_err("unexpected progress reply"));
+                    };
+                    if f.visible_lsn == 0 {
+                        return Ok::<_, DbError>(());
+                    }
+                    if self.spec.dr.mode == simpledb_common::native::Mode::Strict
+                        && f.pending_writes > 0
+                    {
+                        self.wake_strict_publisher();
+                        if tokio::time::Instant::now() >= deadline {
+                            return Err(crate::busy_err("strict publication pending before flush"));
+                        }
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        continue;
+                    }
+                    match self
+                        .write_group(gid, Action::Freeze { through: f.visible_lsn })
+                        .await
+                    {
+                        Ok(_) => break f.manifest.saturating_add(1),
+                        Err(DbError::WriteConflict(_)) => {
+                            // Active memtable was already empty or boundary shifted; nothing to flush.
+                            return Ok(());
+                        }
+                        Err(DbError::ServerBusy(_)) if tokio::time::Instant::now() < deadline => {
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                };
+                loop {
+                    let DataReply::Progress(_, f) =
+                        self.read_group(gid, DataRead::Progress).await?
+                    else {
+                        return Err(crate::cor_err("unexpected progress reply"));
+                    };
+                    if f.manifest >= target_manifest {
+                        return Ok(());
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(crate::busy_err("flush install timeout"));
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .buffer_unordered(16)
+            .try_collect::<Vec<_>>()
+            .await?;
+        Ok(())
     }
     pub(super) async fn mount(&self, g: &Group, peer_id: u64) -> DbResult<()> {
         let id = g.id;

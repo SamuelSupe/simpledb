@@ -734,6 +734,51 @@ impl LsmCore {
             m.refresh_level_disjoint(); g.2 = Arc::new(m);
             self.copr_global_epoch.fetch_add(1, AR);
         }
+        /// Deterministic native Multi-Raft tenant purge: copy-on-write filters active `MemTable`
+        /// (keeping any concurrent checkpoint deferred capture or reader on the previous `Arc`
+        /// untouched), inserts the drop marker segment at `(seg.wal_seq, seg.max_ts)` so snapshot
+        /// tail invariants hold, records `(tid, drop_ts)` in `Manifest.dropped_tenants` with an
+        /// incremented `manifest_id`, clears `CellLockTable` & `table_write_state`, and bumps
+        /// `copr_global_epoch`.
+        pub(super) fn apply_native_tenant_drops(&self, drops: &[(Tid, Lsn)], seg: &WalSegment) -> u64 {
+            let mid = {
+                let mut g = self.state.write();
+                let mem_has_dropped = drops.iter().any(|&(tid, _)| {
+                    let (tp, te, tl) = simpledb_common::codec::tenant_key_bounds_stack(tid);
+                    g.0.has_any_in_range(&tp, &te[..tl])
+                });
+                if mem_has_dropped {
+                    let old_mem = g.0.clone();
+                    let next = MemTable::for_storage(&self.cfg);
+                    let old_seq = old_mem.max_wal_seq();
+                    for (ik, val) in old_mem.internal_entries() {
+                        if let Ok((uk, ts)) = decode_mvcc_key(&ik)
+                            && !extract_tenant_id(uk).is_some_and(|t| drops.iter().any(|&(dt, _)| dt == t))
+                        {
+                            next.insert(uk, ts, val, old_seq);
+                        }
+                    }
+                    let old_ms = old_mem.max_commit_ms();
+                    if old_ms > 0 {
+                        next.record_commit_ms(old_ms);
+                    }
+                    g.0 = Arc::new(next);
+                }
+                let _ = apply_wal_ops(&g.0, seg);
+                let mut m = (*g.2).clone();
+                m.merge_drops(drops.iter().copied());
+                m.manifest_id = m.manifest_id.saturating_add(1);
+                m.refresh_level_disjoint();
+                let mid = m.manifest_id;
+                g.2 = Arc::new(m);
+                mid
+            };
+            for &(tid, dlsn) in drops {
+                self.lock_table.clear_tenant(tid);
+                self.evict_dropped_tenant_cat_shard(tid, dlsn);
+            }
+            mid
+        }
         fn evict_dropped_tenant_cat_shard(&self, tid: Tid, dlsn: Lsn) {
             let prev_ed = self.cat_shards[(tid as usize) & (TENANT_CAT_SHARDS - 1)].write().remove(&tid).map_or(0, |(ed, _)| ed);
             self.atoms[A_CM_LSN].fetch_max(dlsn, AR); self.atoms[A_CM_EP].fetch_add(1, REL);

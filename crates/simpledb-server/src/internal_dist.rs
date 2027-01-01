@@ -81,6 +81,7 @@ impl CellCoprCache {
         let enabled = cap > 0;
         let cache = moka::sync::Cache::builder()
             .max_capacity(cap.max(1))
+            .support_invalidation_closures()
             .weigher(|k: &CoprCacheKey, v: &CachedCoprEntry| -> u32 {
                 (k.payload.len().saturating_add(96).saturating_add(v.wire_ok.len()))
                     .min(u32::MAX as usize) as u32
@@ -99,6 +100,10 @@ impl CellCoprCache {
 
     pub fn invalidate_all(&self) {
         self.cache.invalidate_all();
+    }
+
+    pub fn invalidate_tenant(&self, tid: TenantId) {
+        let _ = self.cache.invalidate_entries_if(move |k, _| k.tenant_id == tid);
     }
 
     pub fn snapshot(&self) -> CoprCacheSnapshot {

@@ -374,6 +374,36 @@ impl Transactions {
     pub(super) fn published(&mut self, through: u64) {
         self.private.retain(|_, i| *i > through);
     }
+    /// Deterministically purge any pending 2PC prewrites, key locks, and unpublished private
+    /// entries belonging to `tenant`. Returns `(removed_prewrite_bytes, had_prepared)`.
+    pub(super) fn purge_tenant(&mut self, tenant: Tid) -> (u64, bool) {
+        let mut removed_bytes = 0u64;
+        let to_remove: Vec<Uuid> = self
+            .redo
+            .keys()
+            .copied()
+            .filter(|id| self.records.get(id).is_some_and(|s| s.plan().tenant == tenant))
+            .collect();
+        let had_prepared = !to_remove.is_empty();
+        for tx_id in to_remove {
+            if let Some(intent) = self.redo.remove(&tx_id) {
+                for op in &intent.writes {
+                    removed_bytes = removed_bytes.saturating_add(op.approx_bytes() as u64);
+                    self.locks.remove(op.key());
+                }
+            }
+            self.records.remove(&tx_id);
+            self.incomplete.remove(&tx_id);
+        }
+        if had_prepared {
+            self.completed_indexed = false;
+            self.completed_one.clear();
+            self.completed_two.clear();
+        }
+        self.private
+            .retain(|k, _| extract_tenant_id(k) != Some(tenant));
+        (removed_bytes, had_prepared)
+    }
     fn ensure_completed_index(&mut self) {
         if self.completed_indexed {
             return;
@@ -876,6 +906,12 @@ impl DataMachine {
                 return Ok(());
             }
             s.gates.check(&s.cursor, &plan.access(self.group.id)?)?;
+            if is_tenant_dropped(s, &a.core, plan.tenant) {
+                return Err(E::TenantSuspended(format!(
+                    "tenant {} has been dropped",
+                    plan.tenant
+                )));
+            }
             s.transactions.check(writes, plan.tenant)?;
             (a.core.clone(), s.cursor.clone())
         };
@@ -996,6 +1032,12 @@ impl DataMachine {
                 return Ok(());
             }
             s.gates.check(&s.cursor, &plan.access(self.group.id)?)?;
+            if is_tenant_dropped(s, &a.core, plan.tenant) {
+                return Err(E::TenantSuspended(format!(
+                    "tenant {} has been dropped",
+                    plan.tenant
+                )));
+            }
             s.transactions.check(writes, plan.tenant)?;
             (a.core.clone(), s.cursor.clone())
         };
@@ -1143,6 +1185,12 @@ impl DataMachine {
                     } else {
                         Err(reject("transaction ID reused"))
                     };
+                }
+                if is_tenant_dropped(state, core, p.tenant) {
+                    return Err(E::TenantSuspended(format!(
+                        "tenant {} has been dropped",
+                        p.tenant
+                    )));
                 }
                 let cur = &mut state.cursor;
                 let access = p.access(id)?;

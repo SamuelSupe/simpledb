@@ -768,6 +768,14 @@ impl Catalog {
                 ));
             }
             let id = slot(&key);
+            // Deleting a tenant slug key physically purges its entire Meta slot (including
+            // embedded API key hashes and custom RBAC roles/grants) and triggers security_epoch bump.
+            if v.is_none() && key.starts_with(codec::encode_tenant_slug_prefix().as_ref()) {
+                if deltas.insert(id, None).is_some() {
+                    return Err(corrupt("duplicate catalog slot"));
+                }
+                continue;
+            }
             let mut entry = self
                 .entries
                 .get(&key)
@@ -861,6 +869,24 @@ impl Catalog {
             }
         }
         Ok(Change::Schema {
+            expected: self.version,
+            definitions: Definitions(deltas),
+        })
+    }
+    /// Build an atomic Meta `Change::Schema` removing every catalog slot belonging to `tid`
+    /// (`db/`, `tbl/`, `GlobalTableMeta`, `view/`, `trig/`, `seq/`, `jpath/`, `stats/`, `meta/`, `idem/`).
+    /// Returns `None` if no catalog entries remain for `tid` (idempotent retry).
+    pub fn purge_tenant(&self, tid: TenantId) -> Option<Change> {
+        let mut deltas = BTreeMap::new();
+        for key in self.entries.keys() {
+            if codec::extract_tenant_id(key) == Some(tid) {
+                deltas.insert(slot(key), None);
+            }
+        }
+        if deltas.is_empty() {
+            return None;
+        }
+        Some(Change::Schema {
             expected: self.version,
             definitions: Definitions(deltas),
         })
@@ -1613,5 +1639,103 @@ mod tests {
         let cat8 = Catalog::apply_deltas(8, [def7], Some(&cat7)).unwrap();
         assert!(cat8.by_id.contains_key(&(tid, 99)), "TRUNCATE TABLE must preserve PartitionSpec");
         assert!(!cat8.by_id.contains_key(&(tid, 11)));
+    }
+
+    #[test]
+    fn purge_tenant_and_slug_delete_physically_remove_all_tenant_slots() {
+        let cells = vec!["c1".into(), "c2".into()];
+        let empty = Catalog {
+            version: 1,
+            latest: 0,
+            entries: Arc::new(BTreeMap::new()),
+            by_id: HashMap::new(),
+            global: GlobalCatalogCache::new(MemoryGlobalCatalog::new()),
+        };
+
+        let slug_a = codec::encode_tenant_slug_key("tenant_a");
+        let slug_b = codec::encode_tenant_slug_key("tenant_b");
+        let db_a = codec::encode_db_key(2, "default");
+        let db_b = codec::encode_db_key(3, "default");
+        let tbl_a = codec::encode_table_key(2, 1, "orders");
+        let tbl_b = codec::encode_table_key(3, 1, "orders");
+        let seq_a = codec::encode_seq_key(2, 10);
+        let jpath_a = codec::encode_jpath_key(2, 10, 1, "$.tag");
+        let stats_a = codec::encode_table_stats_key(2, 1, 10);
+        let catver_a = codec::encode_catalog_version_key(2);
+
+        let db_val = Bytes::from(serde_json::to_vec(&DatabaseSchema { db_id: 1, name: "default".into() }).unwrap());
+        let tbl_a_val = Bytes::from(serde_json::to_vec(&mk_table(1, 10, "orders")).unwrap());
+        let tbl_b_val = Bytes::from(serde_json::to_vec(&mk_table(1, 10, "orders")).unwrap());
+        let draft_a = Draft {
+            slug: "tenant_a".into(),
+            tenant_id: 2,
+            db: "default".into(),
+            table: "orders".into(),
+            spec: DraftSpec::Standard(ParsedPartitionClause {
+                kind: ParsedPartitionKind::Hash {
+                    columns: vec!["id".into()],
+                    algo: simpledb_catalog::HashAlgo::ConsistentFmix,
+                    num_partitions: 2,
+                },
+                partition_group: None,
+            }),
+        };
+        let Change::Schema { definitions: def1, .. } = empty
+            .change(
+                vec![
+                    WriteOp::Put { key: slug_a.clone(), value: Bytes::from_static(b"{\"tenant_id\":2,\"api_keys\":[\"k1\"]}") },
+                    WriteOp::Put { key: slug_b.clone(), value: Bytes::from_static(b"{\"tenant_id\":3}") },
+                    WriteOp::Put { key: db_a.clone(), value: db_val.clone() },
+                    WriteOp::Put { key: db_b.clone(), value: db_val },
+                    WriteOp::Put { key: tbl_a.clone(), value: tbl_a_val },
+                    WriteOp::Put { key: tbl_b.clone(), value: tbl_b_val },
+                    WriteOp::Put { key: seq_a.clone(), value: Bytes::from_static(b"1") },
+                    WriteOp::Put { key: jpath_a.clone(), value: Bytes::from_static(b"1") },
+                    WriteOp::Put { key: stats_a.clone(), value: Bytes::from_static(b"{}") },
+                    WriteOp::Put { key: catver_a.clone(), value: Bytes::from_static(b"1") },
+                ],
+                10,
+                &cells,
+                Some(draft_a),
+            )
+            .unwrap()
+        else {
+            panic!("expected Change::Schema");
+        };
+        let cat2 = Catalog::apply_deltas(2, [def1], Some(&empty)).unwrap();
+        assert!(cat2.by_id.contains_key(&(2, 10)));
+        assert!(cat2.get(&tbl_a, 10).is_some());
+        assert!(cat2.get(&slug_a, 10).is_some());
+
+        // 1. Catalog::purge_tenant(2) removes ALL `extract_tenant_id(k) == Some(2)` slots.
+        let Change::Schema { definitions: purge_def, .. } =
+            cat2.purge_tenant(2).expect("tenant 2 must have catalog slots")
+        else {
+            panic!("expected Change::Schema");
+        };
+        assert!(purge_def.0.values().all(Option::is_none));
+        let cat3 = Catalog::apply_deltas(3, [purge_def], Some(&cat2)).unwrap();
+        assert!(!cat3.by_id.contains_key(&(2, 10)));
+        assert!(cat3.purge_tenant(2).is_none(), "second purge_tenant(2) is idempotent None");
+        for k in [&db_a, &tbl_a, &seq_a, &jpath_a, &stats_a, &catver_a] {
+            assert!(cat3.get(k, 100).is_none(), "tenant 2 catalog key must be purged");
+        }
+        // Tenant 3 remains untouched.
+        assert!(cat3.get(&db_b, 100).is_some());
+        assert!(cat3.get(&tbl_b, 100).is_some());
+        assert!(cat3.get(&slug_b, 100).is_some());
+
+        // 2. Deleting `tenant/by_slug/tenant_a` physically drops the slot (None delta).
+        let Change::Schema { definitions: del_slug, .. } = cat3
+            .change(vec![WriteOp::Delete { key: slug_a.clone() }], 20, &cells, None)
+            .unwrap()
+        else {
+            panic!("expected Change::Schema");
+        };
+        assert_eq!(del_slug.0.get(&slot(&slug_a)), Some(&None));
+        let cat4 = Catalog::apply_deltas(4, [del_slug], Some(&cat3)).unwrap();
+        assert!(cat4.get(&slug_a, 100).is_none());
+        assert!(!cat4.entries.contains_key(&slug_a));
+        assert!(cat4.entries.contains_key(&slug_b));
     }
 }

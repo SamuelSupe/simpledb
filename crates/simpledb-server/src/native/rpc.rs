@@ -46,6 +46,10 @@ pub enum SecurityRpcRequest {
         #[serde(default)]
         min_catalog_version: u64,
     },
+    FenceTenant {
+        identity: simpledb_common::native::Identity,
+        tenant_id: simpledb_common::TenantId,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -656,6 +660,23 @@ impl Cluster {
                 SecurityRpcResponse::Ack {
                     local_security_epoch: target_sec,
                     local_catalog_version: target_cat,
+                }
+            }
+            SecurityRpcRequest::FenceTenant {
+                identity,
+                tenant_id,
+            } => {
+                if *identity != self.spec.identity {
+                    return SecurityRpcResponse::Error("cluster identity mismatch".into());
+                }
+                if *tenant_id == 0 || *tenant_id == simpledb_common::DEFAULT_TENANT_ID {
+                    return SecurityRpcResponse::Error("cannot fence default tenant".into());
+                }
+                self.apply_tenant_fence(*tenant_id).await;
+                let st = self.meta_lease_state();
+                SecurityRpcResponse::Ack {
+                    local_security_epoch: st.security_epoch,
+                    local_catalog_version: st.catalog_version,
                 }
             }
         }

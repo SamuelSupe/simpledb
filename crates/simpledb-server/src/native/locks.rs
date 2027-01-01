@@ -511,6 +511,48 @@ impl GroupLocks {
         }
     }
 
+    fn evict_tenant(&self, tenant: simpledb_common::TenantId) -> usize {
+        let now = Instant::now();
+        let evicted: Vec<(Uuid, Vec<Bytes>, bool)> = {
+            let mut tbl = self.table.lock();
+            let mut out = Vec::new();
+            let mut emptied = Vec::new();
+            for (&tx_id, lease) in tbl.leases.iter_mut() {
+                let mut removed = Vec::new();
+                lease.key_seqs.retain(|k, _| {
+                    if simpledb_common::codec::extract_tenant_id(k) == Some(tenant) {
+                        removed.push(k.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if !removed.is_empty() {
+                    let is_empty = lease.key_seqs.is_empty();
+                    if is_empty {
+                        emptied.push(tx_id);
+                    }
+                    out.push((tx_id, removed, is_empty));
+                }
+            }
+            for tx_id in emptied {
+                tbl.leases.remove(&tx_id);
+                tbl.mark_evicted(tx_id, now);
+            }
+            out
+        };
+        let count = evicted.len();
+        for (tx_id, keys, was_emptied) in evicted {
+            if was_emptied {
+                self.lock_mgr.abort_waiters(tx_id);
+            }
+            if !keys.is_empty() {
+                self.lock_mgr.release_all(tx_id, &keys);
+            }
+        }
+        count
+    }
+
     fn renew_lease(&self, term: u64, tx_id: Uuid, lease_ttl: Duration) -> DbResult<bool> {
         let mut tbl = self.table.lock();
         if self.term.load(Ordering::Acquire) != term || tbl.evicted_txs.contains_key(&tx_id) {
@@ -787,6 +829,19 @@ impl LeaderLockService {
 
     pub fn reap_all_expired(&self) -> usize {
         self.groups.iter().map(|g| g.value().reap_expired()).sum()
+    }
+
+    pub fn evict_tenant_group(&self, group: u64, tenant: simpledb_common::TenantId) -> usize {
+        self.groups
+            .get(&group)
+            .map_or(0, |g| g.evict_tenant(tenant))
+    }
+
+    pub fn evict_tenant_all_groups(&self, tenant: simpledb_common::TenantId) -> usize {
+        self.groups
+            .iter()
+            .map(|g| g.value().evict_tenant(tenant))
+            .sum()
     }
 
     pub fn held_entry_count(&self, group: u64) -> usize {
@@ -3218,5 +3273,57 @@ mod tests {
         let max_exp = Instant::now() + Duration::from_millis(MAX_LOCK_LEASE_TTL_MS + 1000);
         let actual_exp = leader.groups.get(&2).unwrap().table.lock().leases[&tx_huge].expires_at;
         assert!(actual_exp <= max_exp, "CD-07: lease TTL must be capped to MAX_LOCK_LEASE_TTL_MS");
+    }
+
+    #[tokio::test]
+    async fn evict_tenant_releases_only_target_tenant_locks_across_groups() {
+        let leader = LeaderLockService::new();
+        let tx_a1 = Uuid::new_v4();
+        let tx_a2 = Uuid::new_v4();
+        let tx_b = Uuid::new_v4();
+        let ka_g2 = simpledb_common::codec::encode_row_key(2, 10, &[simpledb_common::Datum::Int64(1)]);
+        let ka_g3 = simpledb_common::codec::encode_row_key(2, 10, &[simpledb_common::Datum::Int64(2)]);
+        let kb_g2 = simpledb_common::codec::encode_row_key(3, 10, &[simpledb_common::Datum::Int64(1)]);
+
+        assert!(
+            leader
+                .try_acquire_with_seq(2, 1, tx_a1, ka_g2.clone(), LockMode::Exclusive, Duration::from_secs(30), 1)
+                .unwrap()
+        );
+        assert!(
+            leader
+                .try_acquire_with_seq(3, 1, tx_a2, ka_g3.clone(), LockMode::Exclusive, Duration::from_secs(30), 1)
+                .unwrap()
+        );
+        assert!(
+            leader
+                .try_acquire_with_seq(2, 1, tx_b, kb_g2.clone(), LockMode::Exclusive, Duration::from_secs(30), 1)
+                .unwrap()
+        );
+        assert_eq!(leader.held_entry_count(2), 2);
+        assert_eq!(leader.held_entry_count(3), 1);
+
+        let evicted = leader.evict_tenant_all_groups(2);
+        assert_eq!(evicted, 2);
+        assert_eq!(leader.held_entry_count(2), 1);
+        assert_eq!(leader.held_entry_count(3), 0);
+
+        // Evicted tx_a1 is fenced against re-acquiring, while Tenant B's lock remains held!
+        assert!(matches!(
+            leader.try_acquire_with_seq(2, 1, tx_a1, ka_g2.clone(), LockMode::Exclusive, Duration::from_secs(30), 2),
+            Err(DbError::WriterFenced)
+        ));
+        assert!(
+            !leader
+                .try_acquire_with_seq(2, 1, Uuid::new_v4(), kb_g2.clone(), LockMode::Exclusive, Duration::from_secs(30), 1)
+                .unwrap(),
+            "Tenant B's exclusive lock must remain intact"
+        );
+        assert!(
+            leader
+                .try_acquire_with_seq(2, 1, Uuid::new_v4(), ka_g2, LockMode::Exclusive, Duration::from_secs(30), 1)
+                .unwrap(),
+            "Tenant A's released key must no longer be locked"
+        );
     }
 }

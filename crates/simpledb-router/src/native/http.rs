@@ -1034,6 +1034,35 @@ async fn build(
             tenants.invalidate_security_cache();
         }
     }));
+    let rt_weak = Arc::downgrade(&app.runtime);
+    let dump_weak = Arc::downgrade(&app.dump_sessions);
+    let quotas_weak = Arc::downgrade(&app.quotas);
+    let idem_weak = Arc::downgrade(&app.idem_locks);
+    c.register_tenant_fence_hook(Arc::new(move |tid| {
+        let rt_w = rt_weak.clone();
+        let dump_w = dump_weak.clone();
+        let quotas_w = quotas_weak.clone();
+        let idem_w = idem_weak.clone();
+        Box::pin(async move {
+            if let Some(rt_lock) = rt_w.upgrade() {
+                let rt = rt_lock.read().clone();
+                rt.sql.tenants().evict_tenant_id(tid);
+                rt.sql.cancel_tenant_queries(tid);
+                rt.sql.cancel_tenant_index_jobs(tid);
+                if let Some(ds) = dump_w.upgrade() {
+                    ds.close_tenant_sessions(&rt, tid).await;
+                }
+                rt.sql.txn_manager().abort_tenant_txns(tid).await;
+                rt.sql.remove_tenant_state(tid);
+            }
+            if let Some(q) = quotas_w.upgrade() {
+                q.remove_tenant(tid);
+            }
+            if let Some(il) = idem_w.upgrade() {
+                il.retain(|(t, _), _| *t != tid);
+            }
+        })
+    }));
     let _ = c.renew_meta_lease().await;
     let _ = stop;
     let id = c.spec.identity;

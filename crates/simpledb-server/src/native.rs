@@ -19,7 +19,10 @@ pub use restore::{
     restore_native, retire_native,
 };
 mod strict;
-pub use clock::{ClockStats, CommitGuard, DEFAULT_META_LEASE_TTL, Demand, MetaLeaseState, Snapshot};
+pub use clock::{
+    ClockStats, CommitGuard, DEFAULT_META_LEASE_TTL, Demand, MetaLeaseState, Snapshot,
+    TenantFenceHook,
+};
 pub use replay::{
     Rebuild, VerifiedBase, replay_archive, replay_archive_with_store, verify_baseline,
 };

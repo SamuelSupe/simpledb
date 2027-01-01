@@ -1874,11 +1874,18 @@ admin_ep! {
         s.audit_admin("tenant.update", Some(slug.clone()), &slug, detail); Json(tenant_summary(&rt, &m)).into_response()
     }
     handle_delete_tenant(Path(slug): Path<String>) -> |s, rt| {
+        if slug.eq_ignore_ascii_case(DEFAULT_TENANT_SLUG) {
+            return Err(ApiError(DbError::Forbidden("cannot delete built-in default tenant".into())));
+        }
         let meta = rt.sql.tenants().get_tenant(&slug).await?.ok_or_else(|| ApiError(DbError::TenantNotFound(slug.clone())))?;
+        if meta.tenant_id == simpledb_common::DEFAULT_TENANT_ID || meta.tenant_id == 0 {
+            return Err(ApiError(DbError::Forbidden("cannot delete built-in default tenant".into())));
+        }
         let _freeze = rt.sql.txn_manager().freeze_tenant_writes(meta.tenant_id).await; rt.sql.cancel_tenant_queries(meta.tenant_id); rt.sql.cancel_tenant_index_jobs(meta.tenant_id);
         s.dump_sessions.close_tenant_sessions(&rt, meta.tenant_id).await; rt.sql.txn_manager().abort_tenant_txns(meta.tenant_id).await;
         let tid = rt.sql.tenants().delete_tenant(&slug).await?;
         drop(_freeze); // SRV-P1-4: Release `_freeze` before `remove_tenant_state`.
+        rt.copr_cache.invalidate_tenant(tid);
         s.quotas.remove_tenant(tid); s.metrics.remove_tenant(&slug); s.diagnostics.remove_tenant(&slug); rt.sql.remove_tenant_state(tid); s.idem_locks.retain(|(t, _), _| *t != tid);
         s.audit_admin("tenant.delete", Some(slug.clone()), &slug, format!("tenant_id={tid}"));
         Json(json!({"deleted": true, "tenant_id": tid, "slug": slug})).into_response()

@@ -2298,3 +2298,599 @@ async fn strict_mode_fast_wave_fast_batch_hold_private_record_strict_journal_and
         m.audit_view().await.unwrap()
     );
 }
+
+#[tokio::test]
+async fn drop_tenant_purges_all_key_classes_reclaims_sst_space_and_survives_checkpoint() {
+    use simpledb_common::{Datum, codec, jsonb::CanonicalJsonVal, native::ClockGuard};
+    use gate::{Barrier, Decision, Operation};
+    use transaction::{Participant, Plan, Protocol, Step};
+
+    let s = spec(Mode::Balanced);
+    let store = Osc::new(&simpledb_common::config::ObjectStoreConfig::Memory).unwrap();
+    let m = machine(&s, store.clone()).await;
+    init(&s, &m).await;
+    let act = Position {
+        group: m.meta,
+        index: 4,
+        term: 1,
+    };
+    step(&m, 3, Action::Activate { decision: act }).await.unwrap();
+    step(&m, 4, protect(&m, 3)).await.unwrap();
+
+    // Defense-in-depth: rejecting tenant 0 and DEFAULT_TENANT_ID (1).
+    assert!(matches!(
+        step(
+            &m,
+            5,
+            Action::DropTenant {
+                tenant: 0,
+                ts: 101,
+                round: 1
+            }
+        )
+        .await,
+        Err(E::Forbidden(_))
+    ));
+    assert!(matches!(
+        step(
+            &m,
+            5,
+            Action::DropTenant {
+                tenant: simpledb_common::DEFAULT_TENANT_ID,
+                ts: 101,
+                round: 1
+            }
+        )
+        .await,
+        Err(E::Forbidden(_))
+    ));
+
+    // Seed Tenant 1 (default), Tenant 2 (to drop), and Tenant 3 (survivor) across ALL key classes:
+    // rows, secondary indexes, JSON inverted indexes, blobs, MVCC locks/writes/data, receipts.
+    let big_val = B::from(vec![b'A'; 4096]);
+    let t1_row = codec::encode_row_key(1, 10, &[Datum::Int64(1)]);
+    let t2_row_sst = codec::encode_row_key(2, 20, &[Datum::Int64(1)]);
+    let t2_idx_sst =
+        codec::encode_index_key_ordered(2, 20, 1, &[Datum::Int64(42)], &[], Some(b"pk1"));
+    let t2_inv_sst = codec::encode_inverted_index_key(
+        2,
+        20,
+        2,
+        1,
+        &CanonicalJsonVal::String("hello".into()),
+        b"pk1",
+    );
+    let t2_blob_sst = codec::encode_blob_key(2, 20, b"pk1", 3);
+    let t2_lk = codec::encode_mvcc_lock_key(2, 20, b"lk_active");
+    let t2_wr = codec::encode_mvcc_write_key(2, 20, b"lk1", 101);
+    let t2_da = codec::encode_mvcc_data_key(2, 20, b"lk1", 100);
+    let t2_rc = codec::encode_idem_key(2, &codec::tx_receipt_idem_key("rc-t2-1"));
+    let t3_row = codec::encode_row_key(3, 30, &[Datum::Int64(1)]);
+
+    let lk_payload = crate::mvcc_lock::MvccLock {
+        lock_type: crate::mvcc_lock::LockKind::Put,
+        start_ts: 100,
+        primary_key: B::from_static(b"lk_active"),
+        primary_partition: 0,
+        ttl_ms: 60_000,
+        created_unix_ms: 1,
+        min_commit_ts: 101,
+        use_async_commit: false,
+        secondaries: Vec::new(),
+        short_value: None,
+    }
+    .encode()
+    .unwrap();
+    let wr_payload = crate::mvcc_lock::MvccWrite {
+        start_ts: 100,
+        kind: crate::mvcc_lock::MvccWriteKind::PutDataRef,
+        has_overlapped_rollback: false,
+    }
+    .encode()
+    .unwrap();
+
+    let mut i = 5u64;
+    let mut b1 = batch(1);
+    b1.tenant = 1;
+    b1.timestamp = 101;
+    b1.writes = vec![WriteOp::Put {
+        key: t1_row.clone(),
+        value: B::from_static(b"t1-keep"),
+    }];
+    step(&m, i, Action::Batch(b1)).await.unwrap();
+    i += 1;
+
+    let mut b2 = batch(2);
+    b2.tenant = 2;
+    b2.timestamp = 103;
+    b2.writes = vec![
+        WriteOp::Put { key: t2_row_sst.clone(), value: big_val.clone() },
+        WriteOp::Put { key: t2_idx_sst.clone(), value: B::from_static(b"idx") },
+        WriteOp::Put { key: t2_inv_sst.clone(), value: B::new() },
+        WriteOp::Put { key: t2_blob_sst.clone(), value: big_val.clone() },
+        WriteOp::Put { key: t2_lk.clone(), value: lk_payload },
+        WriteOp::Put { key: t2_wr.clone(), value: wr_payload },
+        WriteOp::Put { key: t2_da.clone(), value: big_val.clone() },
+        WriteOp::Put { key: t2_rc.clone(), value: codec::encode_idem_value(u64::MAX, b"OK") },
+    ];
+    step(&m, i, Action::Batch(b2)).await.unwrap();
+    i += 1;
+
+    let mut b3 = batch(3);
+    b3.tenant = 3;
+    b3.timestamp = 105;
+    b3.writes = vec![WriteOp::Put {
+        key: t3_row.clone(),
+        value: B::from_static(b"t3-keep"),
+    }];
+    step(&m, i, Action::Batch(b3)).await.unwrap();
+    i += 1;
+
+    // Flush Batch 1..3 to L0 SST so Tenant 2 occupies real SST bytes on object store.
+    step(&m, i, Action::Freeze { through: 3 }).await.unwrap();
+    i += 1;
+    let fl = m.plan_flush().await.unwrap().unwrap();
+    fl.upload().await.unwrap();
+    step(&m, i, Action::Install(fl.plan)).await.unwrap();
+    i += 1;
+    let bytes_before_drop = m.live_object_bytes();
+    assert!(bytes_before_drop > 0);
+    assert!(m.tenant_storage_bytes(2) > 8192);
+    assert!(m.tenant_storage_bytes(1) > 0);
+    assert!(m.tenant_storage_bytes(3) > 0);
+    assert_eq!(
+        m.active.read().core.lock_table.min_active_lock_start_ts(),
+        Some(100)
+    );
+
+    // Also add an in-MemTable row + an unresolved 2PC prewrite for Tenant 2.
+    let t2_row_mem = codec::encode_row_key(2, 20, &[Datum::Int64(2)]);
+    let mut b4 = batch(4);
+    b4.tenant = 2;
+    b4.timestamp = 107;
+    b4.writes = vec![WriteOp::Put {
+        key: t2_row_mem.clone(),
+        value: big_val.clone(),
+    }];
+    step(&m, i, Action::Batch(b4)).await.unwrap();
+    i += 1;
+
+    let clock = ClockGuard {
+        identity: s.identity,
+        revision: 1,
+        exclusive: 100_000,
+    };
+    let t2_2pc_key = codec::encode_row_key(2, 20, &[Datum::Int64(99)]);
+    let t2_2pc_writes = vec![WriteOp::Put {
+        key: t2_2pc_key.clone(),
+        value: B::from_static(b"pending-2pc"),
+    }];
+    let g3_uuid = s.groups().nth(2).unwrap().uuid;
+    let plan2 = Plan {
+        id: Uuid::new_v4(),
+        tenant: 2,
+        start: 108,
+        instance: Uuid::new_v4(),
+        round: 1,
+        schema: 1,
+        tables: vec![20],
+        guard: clock,
+        protocol: Protocol::Two,
+        primary: m.group.id,
+        participants: BTreeMap::from([
+            (
+                m.group.id,
+                Participant::new(m.group.uuid, 1, &t2_2pc_writes).unwrap(),
+            ),
+            (3, Participant::new(g3_uuid, 1, &t2_2pc_writes).unwrap()),
+        ]),
+        created_ms: 10,
+        resolve_after_ms: 60_000,
+        key_baselines: BTreeMap::new(),
+    };
+    step(
+        &m,
+        i,
+        Action::Transaction(Box::new(Step::Start {
+            plan: plan2,
+            writes: t2_2pc_writes,
+            expected_lsn: 4,
+            min_commit: 109,
+        })),
+    )
+    .await
+    .unwrap();
+    i += 1;
+    assert!(m.cursor().prewrite_bytes > 0);
+
+    // Apply Action::DropTenant { tenant: 2, ts: 121, round: 1 }.
+    let drop_ts = 121u64;
+    let ResultData::DroppedTenant { at: drop_at, .. } = step(
+        &m,
+        i,
+        Action::DropTenant {
+            tenant: 2,
+            ts: drop_ts,
+            round: 1,
+        },
+    )
+    .await
+    .unwrap()
+    else {
+        panic!("expected ResultData::DroppedTenant");
+    };
+    assert_eq!(drop_at.index, i);
+    i += 1;
+
+    // Immediate post-drop invariants:
+    assert_eq!(m.tenant_storage_bytes(2), 0);
+    assert!(m.tenant_storage_bytes(1) > 0);
+    assert!(m.tenant_storage_bytes(3) > 0);
+    assert_eq!(m.cursor().prewrite_bytes, 0);
+    assert_eq!(
+        m.active.read().core.lock_table.min_active_lock_start_ts(),
+        None,
+        "DropTenant must clear CellLockTable for dropped tenant"
+    );
+    assert_eq!(
+        m.active.read().core.table_write_state(2, 20).0,
+        0,
+        "DropTenant must clear table_write_state for dropped tenant"
+    );
+    let v = m.view();
+    for k in [
+        &t2_row_sst,
+        &t2_idx_sst,
+        &t2_inv_sst,
+        &t2_blob_sst,
+        &t2_lk,
+        &t2_wr,
+        &t2_da,
+        &t2_rc,
+        &t2_row_mem,
+        &t2_2pc_key,
+    ] {
+        assert_eq!(v.get_raw(k, drop_ts).await.unwrap(), None);
+    }
+    let t2_scan = v
+        .scan_raw(&codec::tenant_key_prefix(2), &codec::tenant_key_end(2), drop_ts)
+        .await
+        .unwrap();
+    assert!(t2_scan.is_empty());
+    assert_eq!(
+        v.get_raw(&t1_row, drop_ts).await.unwrap().unwrap(),
+        b"t1-keep".as_slice()
+    );
+    assert_eq!(
+        v.get_raw(&t3_row, drop_ts).await.unwrap().unwrap(),
+        b"t3-keep".as_slice()
+    );
+
+    // Defense-in-depth: late writes for dropped Tenant 2 MUST be rejected.
+    let mut late = batch(6);
+    late.tenant = 2;
+    late.expected_lsn = m.cursor().lsn;
+    late.timestamp = drop_ts + 2;
+    late.writes = vec![WriteOp::Put {
+        key: t2_row_mem.clone(),
+        value: B::from_static(b"zombie"),
+    }];
+    assert!(matches!(
+        step(&m, i, Action::Batch(late)).await,
+        Err(E::TenantSuspended(_))
+    ));
+    i += 1;
+
+    // Idempotent retry of Action::DropTenant succeeds without mutating state.
+    assert!(matches!(
+        step(
+            &m,
+            i,
+            Action::DropTenant {
+                tenant: 2,
+                ts: drop_ts + 4,
+                round: 1
+            }
+        )
+        .await,
+        Ok(ResultData::DroppedTenant { .. })
+    ));
+    i += 1;
+
+    // Protect + checkpoint/reload BEFORE compaction preserves dropped tenant invisibility!
+    step(&m, i, protect(&m, i - 1)).await.unwrap();
+    let ckpt_at = pos(&m, i - 1);
+    let ckpt = m.checkpoint(ckpt_at).await.unwrap().unwrap();
+    let cold_pre = machine(&s, store.clone()).await;
+    cold_pre.restore(ckpt_at, &ckpt).await.unwrap();
+    assert_eq!(cold_pre.tenant_storage_bytes(2), 0);
+    assert_eq!(
+        cold_pre.view().get_raw(&t2_row_sst, drop_ts).await.unwrap(),
+        None
+    );
+    assert_eq!(
+        cold_pre.view().get_raw(&t1_row, drop_ts).await.unwrap().unwrap(),
+        b"t1-keep".as_slice()
+    );
+    assert_eq!(
+        cold_pre.view().get_raw(&t3_row, drop_ts).await.unwrap().unwrap(),
+        b"t3-keep".as_slice()
+    );
+    i += 1;
+
+    // Flush the active MemTable (which holds the 9-byte DropTenant marker) to L0.
+    let through = m.cursor().visible_lsn;
+    step(&m, i, Action::Freeze { through }).await.unwrap();
+    i += 1;
+    let fl2 = m.plan_flush().await.unwrap().unwrap();
+    fl2.upload().await.unwrap();
+    step(&m, i, Action::Install(fl2.plan)).await.unwrap();
+    i += 1;
+
+    // Advance GC floor strictly past drop_ts (even on a quiet shard with visible_ts == drop_ts!).
+    let gc_barrier = Barrier {
+        job: Uuid::new_v4(),
+        begin: Position {
+            group: m.meta,
+            term: 6,
+            index: 50,
+        },
+        operation: Operation::Garbage {
+            through: drop_ts + 10,
+        },
+    };
+    step(&m, i, Action::Fence(gc_barrier.clone(), None))
+        .await
+        .unwrap();
+    i += 1;
+    step(
+        &m,
+        i,
+        Action::Fence(
+            gc_barrier,
+            Some(Decision {
+                at: Position {
+                    group: m.meta,
+                    term: 6,
+                    index: 51,
+                },
+                commit: true,
+            }),
+        ),
+    )
+    .await
+    .unwrap();
+    i += 1;
+
+    assert!(
+        m.needs_compaction(),
+        "needs_compaction must trigger to reclaim dropped tenant SST space"
+    );
+    let limit = crate::compaction::CompactionIoLimiter::new(0);
+    let pin = |_, _| std::future::ready(Ok(()));
+    let compact_action = m
+        .plan_compaction(&limit, &|| false, pin)
+        .await
+        .unwrap()
+        .expect("compaction must produce CompactHistory reclaiming Tenant 2");
+    assert!(matches!(compact_action, Action::CompactHistory(_, _)));
+    step(&m, i, compact_action).await.unwrap();
+    i += 1;
+
+    // Verify physical SST reclamation: live_object_bytes shrunk dramatically, zero SSTs retain
+    // Tenant 2, and Manifest pruned dropped_tenants[2].
+    let bytes_after_compact = m.live_object_bytes();
+    assert!(
+        bytes_after_compact < bytes_before_drop,
+        "physical SST bytes must shrink after compacting dropped tenant ({bytes_after_compact} < {bytes_before_drop})"
+    );
+    let mf = m.manifest();
+    assert!(
+        !mf.l0_ssts
+            .iter()
+            .chain(mf.levels.iter().flatten())
+            .any(|s| s.tenant_bytes.contains_key(&2)),
+        "no remaining SST may reference dropped Tenant 2"
+    );
+    assert!(
+        !mf.dropped_tenants.contains_key(&2),
+        "dropped_tenants metadata should be pruned once all SSTs & MemTables are clean"
+    );
+
+    // Checkpoint + cold restore AFTER compaction preserves Tenant 1 & Tenant 3 and keeps Tenant 2 gone.
+    step(&m, i, protect(&m, i - 1)).await.unwrap();
+    let ckpt2_at = pos(&m, i - 1);
+    let ckpt2 = m.checkpoint(ckpt2_at).await.unwrap().unwrap();
+    let cold_post = machine(&s, store.clone()).await;
+    cold_post.restore(ckpt2_at, &ckpt2).await.unwrap();
+    let cv = cold_post.view();
+    assert_eq!(cv.get_raw(&t1_row, drop_ts).await.unwrap().unwrap(), b"t1-keep".as_slice());
+    assert_eq!(cv.get_raw(&t3_row, drop_ts).await.unwrap().unwrap(), b"t3-keep".as_slice());
+    assert_eq!(cv.get_raw(&t2_row_sst, drop_ts).await.unwrap(), None);
+
+    // Also verify a shard holding ONLY Tenant 2 compacts down to 0 SSTs (`live_object_bytes == 0`)!
+    let m_only = machine(&s, store).await;
+    init(&s, &m_only).await;
+    step(&m_only, 3, Action::Activate { decision: act }).await.unwrap();
+    step(&m_only, 4, protect(&m_only, 3)).await.unwrap();
+    let mut bo = batch(1);
+    bo.tenant = 2;
+    bo.timestamp = 101;
+    bo.writes = vec![WriteOp::Put {
+        key: t2_row_sst.clone(),
+        value: big_val,
+    }];
+    step(&m_only, 5, Action::Batch(bo)).await.unwrap();
+    step(&m_only, 6, Action::Freeze { through: 1 }).await.unwrap();
+    let flo = m_only.plan_flush().await.unwrap().unwrap();
+    flo.upload().await.unwrap();
+    step(&m_only, 7, Action::Install(flo.plan)).await.unwrap();
+    assert!(m_only.live_object_bytes() > 0);
+    step(&m_only, 8, Action::DropTenant { tenant: 2, ts: 121, round: 1 }).await.unwrap();
+    step(&m_only, 9, Action::Freeze { through: 2 }).await.unwrap();
+    let flo2 = m_only.plan_flush().await.unwrap().unwrap();
+    flo2.upload().await.unwrap();
+    step(&m_only, 10, Action::Install(flo2.plan)).await.unwrap();
+    let gb = Barrier {
+        job: Uuid::new_v4(),
+        begin: Position { group: m_only.meta, term: 6, index: 60 },
+        operation: Operation::Garbage { through: 130 },
+    };
+    step(&m_only, 11, Action::Fence(gb.clone(), None)).await.unwrap();
+    step(
+        &m_only,
+        12,
+        Action::Fence(
+            gb,
+            Some(Decision {
+                at: Position { group: m_only.meta, term: 6, index: 61 },
+                commit: true,
+            }),
+        ),
+    )
+    .await
+    .unwrap();
+    let compact_empty = m_only
+        .plan_compaction(&limit, &|| false, pin)
+        .await
+        .unwrap()
+        .expect("single-tenant shard compaction must succeed");
+    step(&m_only, 13, compact_empty).await.unwrap();
+    assert_eq!(
+        m_only.live_object_bytes(),
+        0,
+        "shard containing only dropped tenant must physically reclaim down to 0 SST bytes"
+    );
+}
+
+#[tokio::test]
+async fn strict_mode_drop_tenant_holds_until_protect_and_replays_cleanly_without_resurrection() {
+    use simpledb_common::{Datum, codec};
+    use transaction::audit_archive;
+
+    let s = spec(Mode::Strict);
+    let store = Osc::new(&simpledb_common::config::ObjectStoreConfig::Memory).unwrap();
+    let m = machine(&s, store.clone()).await;
+    init(&s, &m).await;
+    let act = Position {
+        group: m.meta,
+        index: 4,
+        term: 1,
+    };
+    step(&m, 3, Action::Activate { decision: act }).await.unwrap();
+    step(&m, 4, protect(&m, 3)).await.unwrap();
+
+    let t2_k1 = codec::encode_row_key(2, 10, &[Datum::Int64(1)]);
+    let t2_k2 = codec::encode_row_key(2, 10, &[Datum::Int64(2)]);
+    let t3_k1 = codec::encode_row_key(3, 10, &[Datum::Int64(1)]);
+
+    let mut b1 = batch(1);
+    b1.tenant = 2;
+    b1.timestamp = 101;
+    b1.writes = vec![WriteOp::Put {
+        key: t2_k1.clone(),
+        value: B::from_static(b"t2-protected"),
+    }];
+    let a5 = Action::Batch(b1);
+    step(&m, 5, a5.clone()).await.unwrap();
+    let mut b2 = batch(2);
+    b2.tenant = 3;
+    b2.timestamp = 103;
+    b2.writes = vec![WriteOp::Put {
+        key: t3_k1.clone(),
+        value: B::from_static(b"t3-protected"),
+    }];
+    let a6 = Action::Batch(b2);
+    step(&m, 6, a6.clone()).await.unwrap();
+    let p1 = Published {
+        strict_delta: true,
+        identity: s.identity,
+        sequence: 4,
+        round: 0,
+        manifest: [7; 32],
+        through: BTreeMap::from([(m.group.uuid, 6)]),
+    };
+    step(&m, 7, Action::Protect(p1.clone())).await.unwrap();
+
+    // Write another Tenant 2 row (still unpublished/held!) then immediately DropTenant(2).
+    let mut b3 = batch(3);
+    b3.tenant = 2;
+    b3.timestamp = 105;
+    b3.writes = vec![WriteOp::Put {
+        key: t2_k2.clone(),
+        value: B::from_static(b"t2-unprotected"),
+    }];
+    let a8 = Action::Batch(b3);
+    step(&m, 8, a8.clone()).await.unwrap();
+
+    let a9 = Action::DropTenant {
+        tenant: 2,
+        ts: 111,
+        round: 1,
+    };
+    let ResultData::DroppedTenant { at: drop_at, .. } = step(&m, 9, a9.clone()).await.unwrap()
+    else {
+        panic!("expected DroppedTenant");
+    };
+    assert_eq!(drop_at.index, 9);
+
+    // Before Protect: Strict holds index 8 and 9 pending, and strict_window selects them incrementally.
+    assert!(m.waiting_for_publication(111));
+    assert!(m.checkpoint(pos(&m, 9)).await.unwrap().is_none());
+    let win = m.strict_window(6, 1).unwrap();
+    assert!(!win.needs_cut);
+    assert_eq!(win.len(), 2);
+    let sel = strict::select(&BTreeMap::from([(m.group.id, win)]), None).unwrap();
+    assert_eq!(sel.ends[&m.group.id], (pos(&m, 9), 4));
+    m.strict_target(6, 1, pos(&m, 9), 4).unwrap();
+
+    // Apply Protect covering index 9 -> exposes write@8 then drop@9 in order!
+    let p2 = Published {
+        strict_delta: true,
+        identity: s.identity,
+        sequence: 5,
+        round: 0,
+        manifest: [9; 32],
+        through: BTreeMap::from([(m.group.uuid, 9)]),
+    };
+    step(&m, 10, Action::Protect(p2.clone())).await.unwrap();
+    assert!(!m.waiting_for_publication(u64::MAX));
+    assert_eq!(m.tenant_storage_bytes(2), 0);
+    assert!(m.tenant_storage_bytes(3) > 0);
+    assert_eq!(m.view().get_raw(&t2_k1, 111).await.unwrap(), None);
+    assert_eq!(m.view().get_raw(&t2_k2, 111).await.unwrap(), None);
+    assert_eq!(
+        m.view().get_raw(&t3_k1, 111).await.unwrap().unwrap(),
+        b"t3-protected".as_slice()
+    );
+    assert_eq!(
+        audit_archive(&BTreeMap::from([(m.group.id, m.clone())]), None).unwrap(),
+        (0, 0)
+    );
+
+    // Offline S3 DR replay on fresh Strict DataMachine reproduces the drop without resurrecting Tenant 2!
+    let replayed = machine(&s, store).await;
+    init(&s, &replayed).await;
+    step(&replayed, 3, Action::Activate { decision: act }).await.unwrap();
+    step(&replayed, 4, protect(&replayed, 3)).await.unwrap();
+    step(&replayed, 5, a5).await.unwrap();
+    step(&replayed, 6, a6).await.unwrap();
+    step(&replayed, 7, Action::Protect(p1)).await.unwrap();
+    step(&replayed, 8, a8).await.unwrap();
+    step(&replayed, 9, a9).await.unwrap();
+    replayed.expose_restored(&p2).unwrap();
+    assert_eq!(
+        audit_archive(&BTreeMap::from([(replayed.group.id, replayed.clone())]), None).unwrap(),
+        (0, 0)
+    );
+    assert_eq!(
+        replayed.audit_view().await.unwrap(),
+        m.audit_view().await.unwrap()
+    );
+    assert_eq!(replayed.view().get_raw(&t2_k1, 111).await.unwrap(), None);
+    assert_eq!(replayed.view().get_raw(&t2_k2, 111).await.unwrap(), None);
+    assert_eq!(
+        replayed.view().get_raw(&t3_k1, 111).await.unwrap().unwrap(),
+        b"t3-protected".as_slice()
+    );
+}

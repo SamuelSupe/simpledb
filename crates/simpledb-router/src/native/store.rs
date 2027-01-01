@@ -48,6 +48,7 @@ pub(super) struct Store {
     catalog: RwLock<Option<Arc<Catalog>>>,
     catalog_refresh: tokio::sync::Mutex<()>,
     self_arc: std::sync::OnceLock<std::sync::Weak<Store>>,
+    txn_mgr: std::sync::OnceLock<std::sync::Weak<simpledb_catalog::txn::TxnManager>>,
     lock_service: Arc<locks::LeaderLockService>,
     lock_coord: Arc<locks::NativeLockCoordinator>,
     receipt_ttl_ms: u64,
@@ -172,6 +173,7 @@ impl Store {
             catalog: Default::default(),
             catalog_refresh: Default::default(),
             self_arc: std::sync::OnceLock::new(),
+            txn_mgr: std::sync::OnceLock::new(),
             lock_service,
             lock_coord,
             receipt_ttl_ms,
@@ -190,6 +192,7 @@ impl Store {
     /// so expired/evicted distributed row lock leases immediately abort active transactions.
     pub(super) fn bind_txn_manager(&self, txn_mgr: &Arc<simpledb_catalog::txn::TxnManager>) {
         let weak = Arc::downgrade(txn_mgr);
+        let _ = self.txn_mgr.set(weak.clone());
         self.lock_coord.set_on_tx_fenced(Arc::new(move |tx_id| {
             if let Some(tm) = weak.upgrade() {
                 tm.abort_lost_lease(tx_id);
@@ -1700,7 +1703,36 @@ impl StorageEngine for Store {
         false
     }
     fn supports_drop_tenant(&self) -> bool {
-        false
+        true
+    }
+    fn tenant_storage_bytes(&self, tid: TenantId) -> u64 {
+        self.tx.cluster.local_tenant_storage_bytes(tid)
+    }
+    fn all_tenant_storage_bytes(&self) -> std::collections::HashMap<TenantId, u64> {
+        self.tx.cluster.local_all_tenant_storage_bytes()
+    }
+    async fn flush_memtable(&self) -> DbResult<()> {
+        self.tx.cluster.flush_all_groups().await
+    }
+    async fn drop_tenant(&self, tid: TenantId) -> DbResult<()> {
+        if tid == 0 || tid == simpledb_common::DEFAULT_TENANT_ID {
+            return Err(DbError::Forbidden(
+                "cannot drop built-in default tenant".into(),
+            ));
+        }
+        // 1. Fence tenant cluster-wide and deterministically purge all Data Raft groups
+        //    (waiting for Strict S3 archive proofs when Mode::Strict is active).
+        let max_drop_ts = self.tx.cluster.drop_tenant_all_groups(tid).await?;
+        // 2. Purge all Meta catalog entries belonging to `tid` (`db/`, `tbl/`, `GlobalTableMeta`,
+        //    `view/`, `trig/`, `seq/`, `jpath/`, `stats/`, `meta/`, `idem/`).
+        self.purge_tenant_catalog(tid, max_drop_ts).await?;
+        // 3. Reclaim local `TxnManager` tenant quota slot and evict local coprocessor cache.
+        if let Some(tm) = self.txn_mgr.get().and_then(std::sync::Weak::upgrade) {
+            tm.abort_tenant_txns(tid).await;
+            tm.remove_tenant(tid);
+        }
+        self.tx.cluster.copr_cache().invalidate_tenant(tid);
+        Ok(())
     }
     fn cluster_meta_epoch(&self) -> u64 {
         let c = &self.tx.cluster;
@@ -2472,6 +2504,52 @@ impl StorageEngine for Store {
     }
 }
 impl Store {
+    async fn purge_tenant_catalog(&self, tid: TenantId, floor_ts: u64) -> DbResult<()> {
+        let c = &self.tx.cluster;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let snap = self.snapshot(floor_ts, None).await?;
+            let Some(change) = snap.cat.purge_tenant(tid) else {
+                if let Ok(f) = frame() {
+                    *f.current.write() = Some(snap);
+                }
+                return Ok(());
+            };
+            let id = Uuid::new_v4();
+            let begun = match c.begin_change_with_retry(id, change).await {
+                Ok(j) => j,
+                Err(DbError::WriterFenced) if tokio::time::Instant::now() < deadline => continue,
+                Err(e) => return Err(e),
+            };
+            let job = match c.finish_change(id, true).await {
+                Ok(j) => j,
+                Err(e) => {
+                    tracing::debug!(
+                        job = %id,
+                        tid,
+                        %e,
+                        "checking tenant catalog purge outcome after incomplete acknowledgement"
+                    );
+                    c.confirm_change(&begun, true)
+                        .await
+                        .map_err(|_| DbError::CommitOutcomeUnknown(id.to_string()))?
+                }
+            };
+            if job.final_at.is_none() || !job.decision.is_some_and(|d| d.commit) {
+                if tokio::time::Instant::now() < deadline {
+                    continue;
+                }
+                return Err(stale());
+            }
+            // Refresh Store's cached catalog and the active Frame (if any) so the subsequent
+            // tenant slug deletion in `TenantRegistry::delete_tenant` sees the updated schema version.
+            let fresh = self.snapshot(snap.snap.ts.max(floor_ts), None).await?;
+            if let Ok(f) = frame() {
+                *f.current.write() = Some(fresh);
+            }
+            return Ok(());
+        }
+    }
     async fn commit_ops(
         &self,
         tid: u64,

@@ -122,6 +122,11 @@ pub enum Action {
         created_ms: u64,
         batches: Vec<FastBatchEntry>,
     },
+    DropTenant {
+        tenant: Tid,
+        ts: u64,
+        round: u64,
+    },
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Command {
@@ -167,6 +172,10 @@ pub enum ResultData {
     Transaction(Box<transaction::Status>),
     Wave(Vec<R<transaction::Status>>),
     FastWave(u32),
+    DroppedTenant {
+        at: Position,
+        cursor: Box<Frontier>,
+    },
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Pending {
@@ -213,6 +222,17 @@ fn reject(reason: &str) -> E {
 }
 fn sum(data: &[u8]) -> [u8; 32] {
     Sha256::digest(data).into()
+}
+fn is_tenant_dropped(state: &State, core: &LsmCore, tenant: Tid) -> bool {
+    if core.state.read().2.dropped_tenants.contains_key(&tenant) {
+        return true;
+    }
+    !state.pending.is_empty()
+        && state.pending.values().any(|p| {
+            p.held
+                .as_ref()
+                .is_some_and(|seg| seg.dropped_tenants.iter().any(|&(t, _)| t == tenant))
+        })
 }
 
 impl DataMachine {
@@ -270,6 +290,15 @@ impl DataMachine {
             .all_mems()
             .map(|m| m.approx_size() as u64)
             .sum()
+    }
+    pub fn tenant_storage_bytes(&self, tid: Tid) -> u64 {
+        self.active.read().core.tenant_storage_bytes(tid)
+    }
+    pub fn all_tenant_storage_bytes(&self) -> HashMap<Tid, u64> {
+        self.active.read().core.all_tenant_storage_bytes()
+    }
+    pub fn has_nonempty_memtable(&self) -> bool {
+        !self.active.read().core.state.read().0.is_empty()
     }
     pub fn accepts_writes(&self, bytes: u64) -> bool {
         let a = self.active.read();
@@ -697,6 +726,11 @@ impl DataMachine {
         if g.state.gates.check(cur, &eff_access).is_err() {
             return Ok(None);
         }
+        if keys.iter().any(|k| {
+            extract_tenant_id(k).is_some_and(|t| is_tenant_dropped(&g.state, &g.core, t))
+        }) {
+            return Ok(None);
+        }
         if keys.iter().any(|k| g.state.transactions.has_private_lock(k)) {
             return Err(E::ServerBusy("waiting for publication".into()));
         }
@@ -979,6 +1013,12 @@ impl DataMachine {
                 {
                     return Err(reject("tenant key mismatch"));
                 }
+                if is_tenant_dropped(state, core, b.tenant) {
+                    return Err(E::TenantSuspended(format!(
+                        "tenant {} has been dropped",
+                        b.tenant
+                    )));
+                }
                 let result = self.apply_batch(state, core, at, b, digest, command.len() as u64)?;
                 state.strict.local(at, state.cursor.lsn);
                 state.results.insert(result.0, result.1.clone());
@@ -1037,6 +1077,128 @@ impl DataMachine {
                 state.retired.insert(v.path.clone(), (v, at));
                 cur.last_changed = at.index;
                 return Ok(ResultData::Retired(at));
+            }
+            Action::DropTenant { tenant, ts, round } => {
+                if tenant == 0 || tenant == simpledb_common::DEFAULT_TENANT_ID {
+                    return Err(E::Forbidden("cannot drop default tenant".into()));
+                }
+                if cur.activated.is_none() {
+                    return Err(E::WriterFenced);
+                }
+                if cur.closing.is_some() {
+                    return Err(E::ServerBusy("round closing".into()));
+                }
+                if round != cur.round {
+                    return Err(E::ServerBusy("stale recovery round".into()));
+                }
+                // Idempotent replay/retry: if this tenant was already dropped on this shard
+                // (pending Strict archive or already exposed in Manifest), return its proof.
+                if let Some((pending_idx, _)) = state.pending.iter().find(|(_, p)| {
+                    p.held
+                        .as_ref()
+                        .is_some_and(|seg| seg.dropped_tenants.iter().any(|&(t, _)| t == tenant))
+                }) {
+                    let drop_pos = Position {
+                        group: self.group.uuid,
+                        index: *pending_idx,
+                        term: at.term,
+                    };
+                    return Ok(ResultData::DroppedTenant {
+                        at: drop_pos,
+                        cursor: Box::new(state.cursor.clone()),
+                    });
+                }
+                if core.state.read().2.dropped_tenants.contains_key(&tenant) {
+                    let drop_pos = Position {
+                        group: self.group.uuid,
+                        index: cur.protected_index.max(1),
+                        term: at.term,
+                    };
+                    return Ok(ResultData::DroppedTenant {
+                        at: drop_pos,
+                        cursor: Box::new(state.cursor.clone()),
+                    });
+                }
+                if ts == 0 || ts <= cur.gc {
+                    return Err(reject("drop timestamp below safe point"));
+                }
+                if ts <= cur.timestamp {
+                    return Err(reject("drop timestamp behind shard frontier"));
+                }
+                if let Some(proof) = cur.clock {
+                    proof.next_commit(ts.saturating_sub(1))?;
+                }
+                let lsn = cur
+                    .lsn
+                    .checked_add(1)
+                    .ok_or_else(|| reject("LSN exhausted"))?;
+                let (removed_prewrite_bytes, had_prepared) = state.transactions.purge_tenant(tenant);
+                cur.prewrite_bytes = cur.prewrite_bytes.saturating_sub(removed_prewrite_bytes);
+                let drop_key = simpledb_common::codec::tenant_key_prefix(tenant);
+                let created_ms = ts >> 18;
+                let bytes = 64u64;
+                let seg = WalSegment {
+                    writer_epoch: at.term,
+                    wal_seq: lsn,
+                    min_ts: ts,
+                    max_ts: ts,
+                    commit_unix_ms: created_ms,
+                    records: vec![TxnWalRecord {
+                        commit_ts: ts,
+                        tenant_id: tenant,
+                        ops: vec![WriteOp::Delete { key: drop_key }],
+                    }],
+                    dropped_tenants: vec![(tenant, ts)],
+                    ..Default::default()
+                };
+                cur.last_changed = at.index;
+                cur.last_business = at.index;
+                cur.lsn = lsn;
+                cur.timestamp = cur.timestamp.max(ts);
+                cur.debt = cur.debt.saturating_add(bytes);
+                if state.pending.is_empty() {
+                    cur.oldest_pending_ms = created_ms;
+                }
+                let held = if self.mode == Mode::Strict {
+                    Some(seg)
+                } else {
+                    make_visible(core, cur, &seg);
+                    None
+                };
+                match state.pending.entry(at.index) {
+                    std::collections::btree_map::Entry::Vacant(slot) => {
+                        cur.pending_writes += 1;
+                        slot.insert(Pending {
+                            lsn,
+                            ts,
+                            created_ms,
+                            bytes,
+                            held,
+                        });
+                    }
+                    std::collections::btree_map::Entry::Occupied(mut slot) => {
+                        let p = slot.get_mut();
+                        p.lsn = lsn;
+                        p.ts = p.ts.min(ts);
+                        p.bytes = p.bytes.saturating_add(bytes);
+                        if let (Some(existing), Some(mut extra)) = (&mut p.held, held) {
+                            existing.wal_seq = lsn;
+                            existing.min_ts = existing.min_ts.min(extra.min_ts);
+                            existing.max_ts = existing.max_ts.max(extra.max_ts);
+                            existing.records.append(&mut extra.records);
+                            existing.dropped_tenants.append(&mut extra.dropped_tenants);
+                        }
+                    }
+                }
+                if had_prepared {
+                    state.strict.catalog(at, lsn);
+                } else {
+                    state.strict.local(at, lsn);
+                }
+                return Ok(ResultData::DroppedTenant {
+                    at,
+                    cursor: Box::new(state.cursor.clone()),
+                });
             }
         }
         Ok(ResultData::Progress(Box::new(state.cursor.clone())))
@@ -1220,6 +1382,12 @@ impl DataMachine {
                 if e.extra_receipts.len() > 512 {
                     return Err(reject("too many folded receipts in fast wave entry"));
                 }
+                if is_tenant_dropped(state, core, e.tenant) {
+                    return Err(E::TenantSuspended(format!(
+                        "tenant {} has been dropped",
+                        e.tenant
+                    )));
+                }
                 if !e.receipt_key.is_empty() {
                     state.transactions.check_key(&e.receipt_key, e.tenant)?;
                 }
@@ -1360,6 +1528,12 @@ impl DataMachine {
                     slot.1 = slot.1.min(start_ts);
                 } else {
                     instance_min_start.push((b.instance, start_ts));
+                }
+                if is_tenant_dropped(state, core, b.tenant) {
+                    return Err(E::TenantSuspended(format!(
+                        "tenant {} has been dropped",
+                        b.tenant
+                    )));
                 }
                 if !b.receipt_key.is_empty() {
                     state.transactions.check_key(&b.receipt_key, b.tenant)?;
@@ -1544,6 +1718,14 @@ fn expose(core: &LsmCore, state: &mut State, root: &Published, through: u64) {
     }
 }
 fn make_visible(core: &LsmCore, cur: &mut Frontier, seg: &WalSegment) {
+    if !seg.dropped_tenants.is_empty() {
+        let mid = core.apply_native_tenant_drops(&seg.dropped_tenants, seg);
+        cur.manifest = mid;
+        core.atoms[A_VIS].fetch_max(seg.max_ts, REL);
+        cur.visible_lsn = seg.wal_seq;
+        cur.visible_ts = cur.visible_ts.max(seg.max_ts);
+        return;
+    }
     let has_mvcc_cf = seg.records.iter().flat_map(|r| &r.ops).any(|op| {
         let k = op.key();
         simpledb_common::codec::is_mvcc_lock_key(k)

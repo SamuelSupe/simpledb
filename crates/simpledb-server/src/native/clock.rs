@@ -38,6 +38,11 @@ pub struct MetaLeaseState {
 }
 
 type InvalidationHook = Arc<dyn Fn() + Send + Sync>;
+pub type TenantFenceHook = Arc<
+    dyn Fn(simpledb_common::TenantId) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        + Send
+        + Sync,
+>;
 
 pub(super) struct MetaLeaseController {
     state: parking_lot::RwLock<MetaLeaseState>,
@@ -49,6 +54,7 @@ pub(super) struct MetaLeaseController {
     leader_term: Mutex<Option<(u64, Instant)>>,
     last_broadcast_epoch: AtomicU64,
     hooks: parking_lot::RwLock<Vec<InvalidationHook>>,
+    tenant_fence_hooks: parking_lot::RwLock<Vec<TenantFenceHook>>,
     notify: tokio::sync::Notify,
     renew_mu: tokio::sync::Mutex<()>,
 }
@@ -68,6 +74,7 @@ impl MetaLeaseController {
             leader_term: Mutex::new(None),
             last_broadcast_epoch: AtomicU64::new(0),
             hooks: parking_lot::RwLock::new(Vec::new()),
+            tenant_fence_hooks: parking_lot::RwLock::new(Vec::new()),
             notify: tokio::sync::Notify::new(),
             renew_mu: tokio::sync::Mutex::new(()),
         }
@@ -1041,6 +1048,79 @@ impl Cluster {
 
     pub fn register_security_invalidation_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
         self.meta_lease.hooks.write().push(hook);
+    }
+
+    pub fn register_tenant_fence_hook(&self, hook: TenantFenceHook) {
+        self.meta_lease.tenant_fence_hooks.write().push(hook);
+    }
+
+    /// Immediately fence a tenant locally on this node: evict all distributed row locks,
+    /// invalidate `CellCoprCache` entries for `tenant_id`, and invoke registered SQL/session/txn
+    /// teardown hooks.
+    pub async fn apply_tenant_fence(&self, tenant_id: simpledb_common::TenantId) {
+        if tenant_id == 0 || tenant_id == simpledb_common::DEFAULT_TENANT_ID {
+            return;
+        }
+        let _ = self.lock_service.evict_tenant_all_groups(tenant_id);
+        self.data.copr_cache.invalidate_tenant(tenant_id);
+        let hooks: Vec<TenantFenceHook> = self.meta_lease.tenant_fence_hooks.read().clone();
+        for h in hooks {
+            h(tenant_id).await;
+        }
+    }
+
+    /// Broadcast `FenceTenant` across all cluster nodes (including non-Meta Data nodes) after
+    /// running local tenant fencing so active sessions, txns, locks, and copr caches for
+    /// `tenant_id` are immediately cancelled cluster-wide before purging shard data.
+    pub async fn broadcast_fence_tenant(&self, tenant_id: simpledb_common::TenantId) {
+        if tenant_id == 0 || tenant_id == simpledb_common::DEFAULT_TENANT_ID {
+            return;
+        }
+        self.apply_tenant_fence(tenant_id).await;
+        let local_id = self.net.local();
+        let mut target_peers = BTreeSet::new();
+        if let Ok(MetaReply::Directory(d)) = self.meta.query(&MetaQuery::Directory) {
+            target_peers.extend(d.nodes.keys().copied());
+        } else if let Some(d) = self.topology.load() {
+            target_peers.extend(d.nodes.keys().copied());
+        } else {
+            target_peers.extend(self.net.nodes());
+            for n in &self.spec.nodes {
+                target_peers.insert(n.id);
+            }
+        }
+        target_peers.remove(&local_id);
+        let req = super::rpc::SecurityRpcRequest::FenceTenant {
+            identity: self.spec.identity,
+            tenant_id,
+        };
+        let futs = target_peers.into_iter().map(|peer_id| {
+            let req = req.clone();
+            async move {
+                let deadline = Instant::now() + Duration::from_millis(1500);
+                loop {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    let rpc_timeout = rem.clamp(Duration::from_millis(100), Duration::from_millis(500));
+                    match self.send_security_rpc(peer_id, &req, rpc_timeout).await {
+                        Ok(super::rpc::SecurityRpcResponse::Ack { .. })
+                        | Err(super::rpc::SecurityRpcErr::NotFound404) => break,
+                        Ok(other) => {
+                            tracing::debug!(peer = peer_id, tenant_id, ?other, "unexpected FenceTenant reply");
+                        }
+                        Err(super::rpc::SecurityRpcErr::Other(e)) => {
+                            tracing::debug!(peer = peer_id, tenant_id, %e, "FenceTenant RPC failed");
+                        }
+                    }
+                    let after = Instant::now();
+                    if after >= deadline {
+                        tracing::warn!(peer = peer_id, tenant_id, "peer unreachable during FenceTenant broadcast");
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(60).min(deadline.saturating_duration_since(after))).await;
+                }
+            }
+        });
+        futures::future::join_all(futs).await;
     }
 
     fn invoke_security_invalidation_hooks(&self) {
