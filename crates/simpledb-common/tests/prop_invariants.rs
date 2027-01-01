@@ -358,4 +358,114 @@ proptest! {
             prop_assert_eq!(got, exp, "ceiling intersection mismatch for priv={:?} tbl={}", p, probe_tbl);
         }
     }
+
+    // Raw-byte splicing `codec::patch_encoded_row` has exact byte-for-byte parity with
+    // full `decode_row_cells + mutate + try_encode_row_cells` across all Datum variants,
+    // NULL <-> non-NULL transitions, variable-length grow/shrink, and mixed sequential patches.
+    #[test]
+    fn prop_patch_encoded_row_all_datum_types_byte_for_byte_parity(
+        row in prop::collection::vec(
+            prop_oneof![
+                arb_datum(),
+                any::<u64>().prop_map(Datum::UInt64),
+                (-1_000_000_000i64..1_000_000_000).prop_map(Datum::Time),
+                (1u16..10, "[a-z]{1,8}").prop_map(|(r, l)| Datum::Enum(r, l)),
+                (-999_999i64..999_999, 0u32..4).prop_map(|(m, _)| {
+                    Datum::WideDecimal(Box::new(format!("{m}123456789012345678901234567890.5").parse().unwrap()))
+                }),
+            ],
+            3..=8,
+        ),
+        raw_ops in prop::collection::vec(
+            (
+                0usize..8,
+                any::<bool>(),
+                -500i64..=500,
+                any::<bool>(),
+                prop_oneof![
+                    arb_datum(),
+                    any::<u64>().prop_map(Datum::UInt64),
+                    (-1_000_000_000i64..1_000_000_000).prop_map(Datum::Time),
+                    (1u16..10, "[a-z]{0,12}").prop_map(|(r, l)| Datum::Enum(r, l)),
+                ],
+            ),
+            1..=6,
+        ),
+    ) {
+        use simpledb_common::codec::{
+            RowColPatch, StoredCell, decode_row_cells, encode_row_inline_datums,
+            patch_encoded_row, try_encode_row_cells,
+        };
+        let n = row.len();
+        let encoded = encode_row_inline_datums(&row);
+        let patches: Vec<RowColPatch> = raw_ops
+            .iter()
+            .map(|(idx, is_delta, d, sub, val)| {
+                let ci = (*idx % n) as u16;
+                if *is_delta {
+                    RowColPatch::IntDelta {
+                        col_idx: ci,
+                        delta: *d,
+                        sub: *sub,
+                        min: i64::MIN,
+                        max: i64::MAX,
+                        not_null: false,
+                    }
+                } else {
+                    RowColPatch::SetDatum { col_idx: ci, value: val.clone() }
+                }
+            })
+            .collect();
+
+        // Reference oracle via full decode_row_cells + mutate + try_encode_row_cells.
+        let mut cells = decode_row_cells(&encoded).unwrap();
+        let mut expected: Result<Option<Bytes>, bool> = Ok(None);
+        let mut failed_or_fallback = false;
+        for p in &patches {
+            match p {
+                RowColPatch::IntDelta { col_idx, delta, sub, min, max, not_null } => {
+                    match &cells[*col_idx as usize] {
+                        StoredCell::Inline(Datum::Null) => {
+                            if *not_null {
+                                expected = Err(true);
+                                failed_or_fallback = true;
+                                break;
+                            }
+                            cells[*col_idx as usize] = StoredCell::Inline(Datum::Null);
+                        }
+                        StoredCell::Inline(Datum::Int64(cur)) => {
+                            match if *sub { cur.checked_sub(*delta) } else { cur.checked_add(*delta) }
+                                .filter(|&v| v >= *min && v <= *max)
+                            {
+                                Some(next) => cells[*col_idx as usize] = StoredCell::Inline(Datum::Int64(next)),
+                                None => {
+                                    expected = Err(true);
+                                    failed_or_fallback = true;
+                                    break;
+                                }
+                            }
+                        }
+                        _ => {
+                            expected = Ok(None);
+                            failed_or_fallback = true;
+                            break;
+                        }
+                    }
+                }
+                RowColPatch::SetDatum { col_idx, value } => {
+                    cells[*col_idx as usize] = StoredCell::Inline(value.clone());
+                }
+            }
+        }
+        if !failed_or_fallback {
+            expected = Ok(Some(try_encode_row_cells(&cells).unwrap()));
+        }
+
+        let got = patch_encoded_row(&encoded, n, &patches);
+        match (got, expected) {
+            (Err(_), Err(true)) => {}
+            (Ok(g), Ok(e)) => prop_assert_eq!(g, e, "raw-byte splice must match full decode+encode byte-for-byte"),
+            (g, e) => prop_assert!(false, "outcome mismatch: got={g:?}, expected={e:?}"),
+        }
+    }
 }

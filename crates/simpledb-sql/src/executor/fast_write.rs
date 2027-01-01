@@ -357,39 +357,97 @@ fn index_may_depend_on(idx: &simpledb_catalog::IndexDef, col_name: &str) -> bool
 }
 
 #[inline]
-fn schema_is_fast_write_safe(s: &Schema, check_unique: bool) -> bool {
+fn schema_base_fast_safe(s: &Schema) -> bool {
     !s.has_triggers
         && !s.has_inbound_fks
         && s.foreign_keys.is_empty()
         && s.check_constraints.is_empty()
-        && !s.has_generated_columns()
-        && !s
-            .columns
-            .iter()
-            .any(|c| c.auto_increment || c.on_update_precision.is_some())
-        && (!check_unique
-            || s.indexes
-                .iter()
-                .all(|i| !i.is_unique && i.state == Is::Ready))
+        && !s.has_implicit_rowid
 }
 
 #[inline]
+fn schema_has_virtual_generated(s: &Schema) -> bool {
+    s.columns
+        .iter()
+        .any(|c| c.generated.as_ref().is_some_and(|g| !g.stored))
+}
+
+#[inline]
+fn schema_has_unsupported_index_kind(s: &Schema) -> bool {
+    s.indexes.iter().any(|i| {
+        i.is_global
+            || matches!(
+                i.kind,
+                simpledb_catalog::IndexKind::Functional { .. }
+                    | simpledb_catalog::IndexKind::MultiValued { .. }
+            )
+    })
+}
+
+/// Per-operation eligibility for compiled single-row `INSERT` inside `Tx`.
+/// Allows `AUTO_INCREMENT`, `ON UPDATE CURRENT_TIMESTAMP`, `STORED` generated columns,
+/// and local `BTree` (including `UNIQUE`) / `Inverted` indexes.
+#[inline]
+fn schema_is_fast_insert_safe(s: &Schema) -> bool {
+    schema_base_fast_safe(s)
+        && !schema_has_virtual_generated(s)
+        && !schema_has_unsupported_index_kind(s)
+}
+
+/// Eligibility for 0/1-hop direct `FastWriteOp::Insert` (single row key, no secondary indexes,
+/// no `AUTO_INCREMENT` sequence reservation before snapshot). Allows `ON UPDATE CURRENT_TIMESTAMP`.
+#[inline]
+fn schema_is_fast_insert_direct_safe(s: &Schema) -> bool {
+    schema_is_fast_insert_safe(s)
+        && !s.has_generated_columns()
+        && !s.columns.iter().any(|c| c.auto_increment)
+        && !s.primary_key.is_empty()
+        && s.indexes.is_empty()
+}
+
+/// Per-operation eligibility for compiled `UPDATE ... WHERE pk = ?`.
+/// Allows `AUTO_INCREMENT`, `ON UPDATE CURRENT_TIMESTAMP`, and `UNIQUE` indexes whenever
+/// NO unique-indexed column is modified (verified per-statement after resolving assignments).
+#[inline]
+fn schema_is_fast_update_safe(s: &Schema) -> bool {
+    schema_base_fast_safe(s)
+        && !s.has_generated_columns()
+        && !schema_has_unsupported_index_kind(s)
+}
+
+/// Per-operation eligibility for compiled `DELETE ... WHERE pk = ?`.
+/// Allows `AUTO_INCREMENT`, `ON UPDATE CURRENT_TIMESTAMP`, and `UNIQUE` indexes (properly
+/// deleting all unique / secondary / inverted index entries via `delete_row_and_indexes`).
+#[inline]
+fn schema_is_fast_delete_safe(s: &Schema) -> bool {
+    schema_base_fast_safe(s)
+        && !schema_has_virtual_generated(s)
+        && !schema_has_unsupported_index_kind(s)
+}
+
+/// Per-operation eligibility for `execute_fast_batch_insert` (multi-row literal `INSERT` inside `Tx`).
+/// Allows `AUTO_INCREMENT`, `ON UPDATE CURRENT_TIMESTAMP`, `STORED` generated columns, and
+/// local `BTree` (including `UNIQUE`) / `Inverted` indexes.
+#[inline]
 fn schema_is_fast_batch_safe(s: &Schema) -> bool {
-    !s.has_triggers
-        && !s.has_inbound_fks
-        && s.foreign_keys.is_empty()
-        && s.check_constraints.is_empty()
-        && !s
-            .columns
-            .iter()
-            .any(|c| c.generated.as_ref().is_some_and(|g| !g.stored))
-        && !s
-            .columns
-            .iter()
-            .any(|c| c.auto_increment || c.on_update_precision.is_some())
-        && s.indexes
-            .iter()
-            .all(|i| !i.is_unique && !i.is_global && i.state == Is::Ready)
+    schema_base_fast_safe(s)
+        && !schema_has_virtual_generated(s)
+        && !schema_has_unsupported_index_kind(s)
+}
+
+/// Eligibility for 0/1-hop direct `FastWriteOp::InsertBatch` / `AsyncOneRtt` multi-row insert.
+/// Allows `ON UPDATE CURRENT_TIMESTAMP` and `STORED` generated columns; delegates `AUTO_INCREMENT`
+/// and `UNIQUE` / `Inverted` indexes to `execute_fast_batch_insert`.
+#[inline]
+fn schema_is_fast_batch_direct_safe(s: &Schema) -> bool {
+    schema_is_fast_batch_safe(s)
+        && !s.columns.iter().any(|c| c.auto_increment)
+        && !s.primary_key.is_empty()
+        && s.indexes.iter().all(|i| {
+            !i.is_unique
+                && i.state == Is::Ready
+                && matches!(i.kind, simpledb_catalog::IndexKind::BTree)
+        })
 }
 
 #[inline]
@@ -438,6 +496,15 @@ enum ResolvedAssign<'a> {
     Delta(usize, i64, bool),
 }
 
+impl ResolvedAssign<'_> {
+    #[inline]
+    fn col_idx(&self) -> usize {
+        match *self {
+            Self::Val(ci, _) | Self::Delta(ci, _, _) => ci,
+        }
+    }
+}
+
 #[inline]
 fn datum_exceeds_inline(v: &D, limit: usize) -> bool {
     match v {
@@ -449,13 +516,136 @@ fn datum_exceeds_inline(v: &D, limit: usize) -> bool {
 }
 
 #[inline]
-fn is_pk_target_eligible(schema: &Schema, where_col: &str, check_unique: bool) -> bool {
-    schema_is_fast_write_safe(schema, check_unique)
-        && schema.primary_key.len() == 1
+fn pk_matches_where_col(schema: &Schema, where_col: &str) -> bool {
+    schema.primary_key.len() == 1
         && schema.columns[schema.pk_col_indices()[0]]
             .name
             .eq_ignore_ascii_case(where_col)
         && is_fast_pk_col_write(&schema.columns[schema.pk_col_indices()[0]])
+}
+
+#[inline]
+fn is_update_pk_eligible(schema: &Schema, where_col: &str) -> bool {
+    schema_is_fast_update_safe(schema) && pk_matches_where_col(schema, where_col)
+}
+
+#[inline]
+fn is_delete_pk_eligible(schema: &Schema, where_col: &str) -> bool {
+    schema_is_fast_delete_safe(schema) && pk_matches_where_col(schema, where_col)
+}
+
+#[inline]
+fn explicit_positive_auto_inc(v: &D) -> Option<u64> {
+    match *v {
+        D::Int64(n) if n > 0 => Some(n as u64),
+        D::UInt64(n) if n > 0 => Some(n),
+        _ => v
+            .as_decimal()
+            .and_then(|d| rust_decimal::prelude::ToPrimitive::to_u64(&d))
+            .filter(|&n| n > 0),
+    }
+}
+
+/// Evaluate the `ON UPDATE CURRENT_TIMESTAMP(fsp)` timestamp value for `col` matching
+/// `RowMut::refresh_ts` in `dml.rs` (UTC for `TIMESTAMP`, session local time for `DATETIME`).
+#[inline]
+fn eval_on_update_ts(col: &Col, stmt_micros: i64) -> D {
+    let p = col.on_update_precision.unwrap_or(0);
+    let unit = 10_i64.pow(6 - u32::from(p));
+    let raw_us = match col.data_type {
+        Dt::Timestamp | Dt::TimestampFsp(_) => stmt_micros,
+        _ => crate::session::time_zone().utc_to_local_micros(stmt_micros),
+    };
+    D::Timestamp(raw_us / unit * unit)
+}
+
+/// Return column indices with `on_update_precision.is_some()` that are NOT explicitly assigned.
+fn collect_untouched_on_update_cols(schema: &Schema, resolved: &[ResolvedAssign<'_>]) -> Vec<usize> {
+    let mut out = Vec::new();
+    for (i, col) in schema.columns.iter().enumerate() {
+        if col.on_update_precision.is_some() && !resolved.iter().any(|ra| ra.col_idx() == i) {
+            out.push(i);
+        }
+    }
+    out
+}
+
+/// Apply `ON UPDATE CURRENT_TIMESTAMP(fsp)` to untouched `on_update` columns iff `nr != or`.
+fn apply_on_update_ts(
+    schema: &Schema,
+    or: &[D],
+    nr: &mut [D],
+    untouched_on_update: &[usize],
+    stmt_micros: i64,
+) {
+    if untouched_on_update.is_empty() || or == nr {
+        return;
+    }
+    for &ci in untouched_on_update {
+        nr[ci] = eval_on_update_ts(&schema.columns[ci], stmt_micros);
+    }
+}
+
+/// True iff any column modified by the `UPDATE` (explicit assignments OR auto-injected
+/// `on_update_precision` columns) is referenced by any `UNIQUE` index.
+fn update_touches_unique_index(
+    schema: &Schema,
+    resolved: &[ResolvedAssign<'_>],
+    untouched_on_update: &[usize],
+) -> bool {
+    let any_unique = schema.indexes.iter().any(|i| i.is_unique);
+    if !any_unique {
+        return false;
+    }
+    let touches = |ci: usize| {
+        let cname = &schema.columns[ci].name;
+        schema
+            .indexes
+            .iter()
+            .any(|idx| idx.is_unique && index_may_depend_on(idx, cname))
+    };
+    resolved.iter().any(|ra| touches(ra.col_idx()))
+        || untouched_on_update.iter().any(|&ci| touches(ci))
+}
+
+/// True iff raw byte equality of the patched cell is 1-to-1 with `Datum::eq` (used when checking
+/// `after_explicit != raw` to decide whether `ON UPDATE CURRENT_TIMESTAMP` must fire).
+#[inline]
+fn patch_has_exact_byte_eq(p: &simpledb_common::codec::RowColPatch) -> bool {
+    match p {
+        simpledb_common::codec::RowColPatch::IntDelta { .. } => true,
+        simpledb_common::codec::RowColPatch::SetDatum { value, .. } => !matches!(
+            value,
+            D::Float64(_) | D::Decimal(_) | D::WideDecimal(_) | D::Jsonb(_)
+        ),
+    }
+}
+
+/// True iff `explicit_patches` is mathematically guaranteed to change any existing row (or error),
+/// allowing leader-side `FastWriteOp::AtomicUpdate` to unconditionally inject `on_update` timestamps.
+fn patches_guarantee_row_change(patches: &[simpledb_common::codec::RowColPatch]) -> bool {
+    patches.iter().any(|p| {
+        let simpledb_common::codec::RowColPatch::IntDelta {
+            col_idx,
+            delta,
+            not_null: true,
+            ..
+        } = *p
+        else {
+            return false;
+        };
+        delta != 0
+            && patches
+                .iter()
+                .filter(|other| match **other {
+                    simpledb_common::codec::RowColPatch::IntDelta { col_idx: c, .. }
+                    | simpledb_common::codec::RowColPatch::SetDatum { col_idx: c, .. } => {
+                        c == col_idx
+                    }
+                })
+                .count()
+                == 1
+    })
 }
 
 fn resolve_insert_targets_and_provided(
@@ -463,6 +653,7 @@ fn resolve_insert_targets_and_provided(
     columns: &[String],
     val_len: usize,
     skip_generated: bool,
+    allow_dynamic_defaults: bool,
 ) -> Option<(Vec<usize>, Vec<bool>)> {
     let targets: Vec<usize> = if columns.is_empty() {
         schema
@@ -489,34 +680,68 @@ fn resolve_insert_targets_and_provided(
     for &ci in &targets {
         provided[ci] = true;
     }
-    if schema.columns.iter().enumerate().any(|(i, c)| {
-        !provided[i] && (!skip_generated || c.generated.is_none()) && c.default_expr_sql.is_some()
-    }) {
-        return None;
+    if !allow_dynamic_defaults {
+        for (i, c) in schema.columns.iter().enumerate() {
+            if !provided[i]
+                && (!skip_generated || c.generated.is_none())
+                && !c.auto_increment
+                && let Some(ref def_sql) = c.default_expr_sql
+            {
+                let ast = parse_single_expr(def_sql).ok()?;
+                if !is_deterministic_expr(&ast) {
+                    return None;
+                }
+            }
+        }
     }
     Some((targets, provided))
 }
 
-type BatchInsertTargets = (Vec<usize>, Vec<bool>, Vec<(usize, D)>);
+enum BatchMissingDefault {
+    Fixed(usize, D),
+    Dynamic(usize),
+}
+
+type BatchInsertTargets = (Vec<usize>, Vec<bool>, Vec<BatchMissingDefault>);
 
 fn resolve_batch_targets_and_defaults(
     schema: &Schema,
     columns: &[String],
     val_len: usize,
+    allow_dynamic_defaults: bool,
 ) -> Res<Option<BatchInsertTargets>> {
-    let Some((targets, provided)) = resolve_insert_targets_and_provided(schema, columns, val_len, true) else {
+    let Some((targets, provided)) = resolve_insert_targets_and_provided(
+        schema,
+        columns,
+        val_len,
+        true,
+        allow_dynamic_defaults,
+    ) else {
         return Ok(None);
     };
     let mut missing_defaults = Vec::new();
     for (i, col) in schema.columns.iter().enumerate() {
-        if !provided[i] && col.generated.is_none() {
-            missing_defaults.push((i, default_column_value(col)?));
+        if !provided[i] && col.generated.is_none() && !col.auto_increment {
+            match &col.default_expr_sql {
+                Some(sql) => {
+                    let ast = parse_single_expr(sql)?;
+                    if is_deterministic_expr(&ast) {
+                        let v = cast_column_dml(&default_column_value(col)?, col)?;
+                        missing_defaults.push(BatchMissingDefault::Fixed(i, v));
+                    } else {
+                        missing_defaults.push(BatchMissingDefault::Dynamic(i));
+                    }
+                }
+                None => {
+                    missing_defaults.push(BatchMissingDefault::Fixed(i, default_column_value(col)?));
+                }
+            }
         }
     }
     Ok(Some((targets, provided, missing_defaults)))
 }
 
-fn build_single_insert_row(
+fn build_single_insert_row_base(
     schema: &Schema,
     targets: &[usize],
     provided: &[bool],
@@ -529,14 +754,39 @@ fn build_single_insert_row(
         row[ci] = cast_column_dml(raw_v, &schema.columns[ci])?;
     }
     for (i, col) in schema.columns.iter().enumerate() {
-        if !provided[i] {
-            row[i] = default_column_value(col)?;
+        if !provided[i] && col.generated.is_none() && !col.auto_increment {
+            row[i] = if col.default_expr_sql.is_some() {
+                cast_column_dml(&default_column_value(col)?, col)?
+            } else {
+                default_column_value(col)?
+            };
         }
     }
-    if schema.pk_col_indices().into_iter().any(|pi| row[pi].is_null()) {
-        return Ok(None);
-    }
     Ok(Some(row))
+}
+
+async fn populate_auto_inc_for_row(
+    ctx: &Ctx<'_>,
+    tx: &mut Tx,
+    schema: &Schema,
+    row: &mut [D],
+    first_gen: &mut Option<u64>,
+    last_exp: &mut Option<u64>,
+) -> Res<()> {
+    for (i, col) in schema.columns.iter().enumerate() {
+        if col.generated.is_some() || !col.auto_increment {
+            continue;
+        }
+        if is_auto_inc_trigger(&row[i]) {
+            let next = alloc_auto_inc(ctx, tx, schema.table_id, None).await?;
+            row[i] = D::UInt64(next).cast_to(&col.data_type)?;
+            first_gen.get_or_insert(next);
+        } else if let Some(exp) = explicit_positive_auto_inc(&row[i]) {
+            alloc_auto_inc(ctx, tx, schema.table_id, Some(exp)).await?;
+            *last_exp = Some(exp);
+        }
+    }
+    Ok(())
 }
 
 fn resolve_assigns<'a>(
@@ -582,12 +832,17 @@ fn resolve_assigns<'a>(
 fn build_inplace_patches(
     schema: &Schema,
     resolved: &[ResolvedAssign<'_>],
+    untouched_on_update: &[usize],
 ) -> Option<Vec<simpledb_common::codec::RowColPatch>> {
+    for &ci in untouched_on_update {
+        let col = &schema.columns[ci];
+        if schema.indexes.iter().any(|idx| index_may_depend_on(idx, &col.name)) {
+            return None;
+        }
+    }
     let mut patches = Vec::with_capacity(resolved.len());
     for ra in resolved {
-        let ci = match *ra {
-            ResolvedAssign::Val(ci, _) | ResolvedAssign::Delta(ci, _, _) => ci,
-        };
+        let ci = ra.col_idx();
         let col = &schema.columns[ci];
         if schema.indexes.iter().any(|idx| index_may_depend_on(idx, &col.name)) {
             return None;
@@ -622,7 +877,44 @@ fn build_inplace_patches(
             }
         }
     }
+    if !untouched_on_update.is_empty() && !patches.iter().all(patch_has_exact_byte_eq) {
+        return None;
+    }
     Some(patches)
+}
+
+/// Apply `explicit_patches` via zero-decode raw-byte splicing, then splice any untouched
+/// `ON UPDATE CURRENT_TIMESTAMP(fsp)` columns iff the row actually changed (`after_explicit != raw`).
+fn apply_inplace_patches_with_on_update(
+    raw: &[u8],
+    schema: &Schema,
+    explicit_patches: &[simpledb_common::codec::RowColPatch],
+    untouched_on_update: &[usize],
+    stmt_micros: i64,
+) -> Res<Option<Bytes>> {
+    let Some(after_explicit) = simpledb_common::codec::patch_encoded_row(
+        raw,
+        schema.columns.len(),
+        explicit_patches,
+    )?
+    else {
+        return Ok(None);
+    };
+    if untouched_on_update.is_empty() || after_explicit.as_ref() == raw {
+        return Ok(Some(after_explicit));
+    }
+    let on_upd_patches: Vec<simpledb_common::codec::RowColPatch> = untouched_on_update
+        .iter()
+        .map(|&ci| simpledb_common::codec::RowColPatch::SetDatum {
+            col_idx: ci as u16,
+            value: eval_on_update_ts(&schema.columns[ci], stmt_micros),
+        })
+        .collect();
+    simpledb_common::codec::patch_encoded_row(
+        &after_explicit,
+        schema.columns.len(),
+        &on_upd_patches,
+    )
 }
 
 fn apply_resolved_assigns(
@@ -727,46 +1019,76 @@ pub(crate) async fn execute_fast_write(
             let ctx = &lctx;
             ctx.priv_check(ctx.database, Some(table), P::Insert)?;
             let schema = ctx.need_tbl_dml(ctx.database, table, tx).await?;
-            if !schema_is_fast_write_safe(&schema, true) {
+            if !schema_is_fast_insert_safe(&schema) {
                 if cache_ok { tpl.mark_unsupported(tid, eff_db, ep); }
                 return Ok(None);
             }
             if cache_ok { tpl.store_schema(tid, eff_db, ep, &schema); }
+            let has_gen = schema.has_generated_columns();
             let Some((targets, provided)) =
-                resolve_insert_targets_and_provided(&schema, columns, values.len(), false)
+                resolve_insert_targets_and_provided(&schema, columns, values.len(), has_gen, true)
             else {
                 if cache_ok { tpl.mark_unsupported(tid, eff_db, ep); }
                 return Ok(None);
             };
             ctx.check_storage_quota(0)?;
-            let Some(row) = build_single_insert_row(&schema, &targets, &provided, values, params)? else {
+            let Some(mut row) =
+                build_single_insert_row_base(&schema, &targets, &provided, values, params)?
+            else {
                 return Ok(None);
             };
-            validate_insert_row(&schema, &row, &provided)?;
-            let epk = encode_table_pk_suffix(&schema, &row);
-            let row_key = ctx.row_key(schema.table_id, &epk);
-            let conditional = !schema.has_implicit_rowid
-                && schema.indexes.is_empty()
-                && row.iter().all(|v| {
-                    !matches!(v, D::Jsonb(jb) if jb.len() > schema.blob_inline_threshold_bytes)
-                });
-            let deferred = if conditional {
-                tx.defer_insert_if_supported(ctx.engine, ctx.lock_mgr, row_key.clone())
+            let sp = tx.savepoint();
+            let res: Res<Option<u64>> = async {
+                let (mut first_gen, mut last_exp) = (None, None);
+                if schema.columns.iter().any(|c| c.generated.is_none() && c.auto_increment) {
+                    populate_auto_inc_for_row(
+                        ctx,
+                        tx,
+                        &schema,
+                        &mut row,
+                        &mut first_gen,
+                        &mut last_exp,
+                    )
+                    .await?;
+                }
+                if has_gen {
+                    populate_generated_columns(&schema, &mut row)?;
+                }
+                validate_insert_row(&schema, &row, &provided)?;
+                if schema.pk_col_indices().into_iter().any(|pi| row[pi].is_null()) {
+                    return Err(DbError::NotNullViolation("PRIMARY".into()));
+                }
+                let epk = encode_table_pk_suffix(&schema, &row);
+                let row_key = ctx.row_key(schema.table_id, &epk);
+                let conditional = tx.write_buffer.catalog_write_count() == 0
+                    && schema.indexes.is_empty()
+                    && row.iter().all(|v| {
+                        !matches!(v, D::Jsonb(jb) if jb.len() > schema.blob_inline_threshold_bytes)
+                    });
+                let deferred = if conditional {
+                    tx.defer_insert_if_supported(ctx.engine, ctx.lock_mgr, row_key.clone())
+                        .await?
+                } else {
+                    false
+                };
+                if !deferred && ctx.lock_get(tx, row_key, Lm::Exclusive).await?.is_some() {
+                    return Err(DbError::DuplicateKey("PRIMARY".into()));
+                }
+                let d = write_row_and_indexes_with_epk(ctx, tx, &schema, &row, None, Some(&epk))
                     .await?
-            } else {
-                false
-            };
-            if !deferred && ctx.lock_get(tx, row_key, Lm::Exclusive).await?.is_some() {
-                return Err(DbError::DuplicateKey("PRIMARY".into()));
+                    .max(0) as u64;
+                if d > 0 {
+                    ctx.check_storage_quota(d)?;
+                }
+                Ok(first_gen.or(last_exp))
             }
-            let d = write_row_and_indexes_with_epk(ctx, tx, &schema, &row, None, Some(&epk))
-                .await?
-                .max(0) as u64;
-            if d > 0 {
-                ctx.check_storage_quota(d)?;
-            }
+            .await;
+            let lid = finish_sp(tx, sp, res)?;
             ctx.notify_table_write(&schema, 1);
-            Ok(Some(Out::affected(1, None, tx.read_ts)))
+            if let Some(id) = lid {
+                crate::session::set_last_insert_id(id);
+            }
+            Ok(Some(Out::affected(1, lid, tx.read_ts)))
         }
         FastWriteKind::UpdatePk { db, table, assigns, where_col, pk_val } => {
             let eff_db = db.as_deref().unwrap_or(ctx.database);
@@ -779,11 +1101,10 @@ pub(crate) async fn execute_fast_write(
             let ctx = &lctx;
             ctx.priv_check(ctx.database, Some(table), P::Update)?;
             let schema = ctx.need_tbl_dml(ctx.database, table, tx).await?;
-            if !is_pk_target_eligible(&schema, where_col, true) {
+            if !is_update_pk_eligible(&schema, where_col) {
                 if cache_ok { tpl.mark_unsupported(tid, eff_db, ep); }
                 return Ok(None);
             }
-            if cache_ok { tpl.store_schema(tid, eff_db, ep, &schema); }
             let pk_ci = schema.pk_col_indices()[0];
             // Validate all assignment target columns BEFORE any `pk IS NULL` / 0-row early return.
             let resolved_assigns = match resolve_assigns(&schema, pk_ci, assigns, params) {
@@ -794,6 +1115,12 @@ pub(crate) async fn execute_fast_write(
                     return Ok(None);
                 }
             };
+            let untouched_on_update = collect_untouched_on_update_cols(&schema, &resolved_assigns);
+            if update_touches_unique_index(&schema, &resolved_assigns, &untouched_on_update) {
+                if cache_ok { tpl.mark_unsupported(tid, eff_db, ep); }
+                return Ok(None);
+            }
+            if cache_ok { tpl.store_schema(tid, eff_db, ep, &schema); }
             let Some(raw_pk) = pk_val.eval(params) else { return Ok(None); };
             if raw_pk.is_null() {
                 return Ok(Some(Out::affected(0, None, tx.read_ts)));
@@ -802,42 +1129,52 @@ pub(crate) async fn execute_fast_write(
                 return Ok(None);
             };
             ctx.check_storage_quota(0)?;
-            // Zero-decode in-place row patch when no assigned column is indexed: avoids decoding
-            // all cells into Vec<Datum>, cloning the row, validating unchanged columns, and
-            // re-encoding the full row on every interactive-tx PK UPDATE (`ACID_*_Tx`).
-            let (epk, oc, or) = if let Some(patches) = build_inplace_patches(&schema, &resolved_assigns) {
-                let epk = encode_pk_suffix(std::slice::from_ref(&pk_cast));
-                let rk = ctx.row_key(schema.table_id, &epk);
-                let Some(raw) = ctx.lock_get(tx, rk.clone(), Lm::Exclusive).await? else {
-                    ctx.notify_table_write(&schema, 0);
-                    return Ok(Some(Out::affected(0, None, tx.read_ts)));
+            // Zero-decode raw-byte splicing when no modified column (explicit or untouched
+            // `ON UPDATE CURRENT_TIMESTAMP`) is indexed: avoids decoding untouched columns into
+            // `Vec<Datum>`, cloning the row, validating unchanged columns, and re-encoding.
+            let (epk, oc, or) =
+                if let Some(patches) = build_inplace_patches(&schema, &resolved_assigns, &untouched_on_update) {
+                    let epk = encode_pk_suffix(std::slice::from_ref(&pk_cast));
+                    let rk = ctx.row_key(schema.table_id, &epk);
+                    let Some(raw) = ctx.lock_get(tx, rk.clone(), Lm::Exclusive).await? else {
+                        ctx.notify_table_write(&schema, 0);
+                        return Ok(Some(Out::affected(0, None, tx.read_ts)));
+                    };
+                    if let Some(new_bytes) = apply_inplace_patches_with_on_update(
+                        &raw,
+                        &schema,
+                        &patches,
+                        &untouched_on_update,
+                        ctx.qos.statement_micros,
+                    )? {
+                        let changed = u64::from(new_bytes != raw);
+                        let d = new_bytes.len().saturating_sub(raw.len()) as u64;
+                        if d > 0 { ctx.check_storage_quota(d)?; }
+                        ctx.put(tx, rk, new_bytes).await?;
+                        ctx.notify_table_write(&schema, 1);
+                        crate::session::record_rows_changed(changed);
+                        return Ok(Some(Out::affected(1, None, tx.read_ts)));
+                    }
+                    let (oc, or) = ctx.dec_cells(Some(tx), &schema, &epk, &raw).await?;
+                    (epk, oc, or)
+                } else {
+                    let Some(locked) = lock_and_decode_pk(ctx, tx, &schema, &pk_cast).await? else {
+                        return Ok(Some(Out::affected(0, None, tx.read_ts)));
+                    };
+                    locked
                 };
-                if let Some(new_bytes) = simpledb_common::codec::patch_encoded_row(
-                    &raw,
-                    schema.columns.len(),
-                    &patches,
-                )? {
-                    let changed = u64::from(new_bytes != raw);
-                    let d = new_bytes.len().saturating_sub(raw.len()) as u64;
-                    ctx.put(tx, rk, new_bytes).await?;
-                    if d > 0 { ctx.check_storage_quota(d)?; }
-                    ctx.notify_table_write(&schema, 1);
-                    crate::session::record_rows_changed(changed);
-                    return Ok(Some(Out::affected(1, None, tx.read_ts)));
-                }
-                let (oc, or) = ctx.dec_cells(Some(tx), &schema, &epk, &raw).await?;
-                (epk, oc, or)
-            } else {
-                let Some(locked) = lock_and_decode_pk(ctx, tx, &schema, &pk_cast).await? else {
-                    return Ok(Some(Out::affected(0, None, tx.read_ts)));
-                };
-                locked
-            };
-            let nr = apply_resolved_assigns(&schema, &or, &resolved_assigns)?;
+            let mut nr = apply_resolved_assigns(&schema, &or, &resolved_assigns)?;
+            apply_on_update_ts(&schema, &or, &mut nr, &untouched_on_update, ctx.qos.statement_micros);
             validate_row(&schema, &nr)?;
             let changed = u64::from(nr != or);
-            let d = apply_row_update(ctx, tx, &schema, &epk, &or, &oc, &nr).await?.max(0) as u64;
-            if d > 0 { ctx.check_storage_quota(d)?; }
+            let sp = tx.savepoint();
+            let res: Res<()> = async {
+                let d = apply_row_update(ctx, tx, &schema, &epk, &or, &oc, &nr).await?.max(0) as u64;
+                if d > 0 { ctx.check_storage_quota(d)?; }
+                Ok(())
+            }
+            .await;
+            finish_sp(tx, sp, res)?;
             ctx.notify_table_write(&schema, 1);
             crate::session::record_rows_changed(changed);
             Ok(Some(Out::affected(1, None, tx.read_ts)))
@@ -853,10 +1190,11 @@ pub(crate) async fn execute_fast_write(
             let ctx = &lctx;
             ctx.priv_check(ctx.database, Some(table), P::Delete)?;
             let schema = ctx.need_tbl_dml(ctx.database, table, tx).await?;
-            if !is_pk_target_eligible(&schema, where_col, false) {
+            if !is_delete_pk_eligible(&schema, where_col) {
                 if cache_ok { tpl.mark_unsupported(tid, eff_db, ep); }
                 return Ok(None);
             }
+            if cache_ok { tpl.store_schema(tid, eff_db, ep, &schema); }
             let pk_ci = schema.pk_col_indices()[0];
             let Some(raw_pk) = pk_val.eval(params) else { return Ok(None); };
             if raw_pk.is_null() {
@@ -868,7 +1206,9 @@ pub(crate) async fn execute_fast_write(
             let Some((_, oc, or)) = lock_and_decode_pk(ctx, tx, &schema, &pk_cast).await? else {
                 return Ok(Some(Out::affected(0, None, tx.read_ts)));
             };
-            delete_row_and_indexes(ctx, tx, &schema, &or, &oc).await?;
+            let sp = tx.savepoint();
+            let res = delete_row_and_indexes(ctx, tx, &schema, &or, &oc).await;
+            finish_sp(tx, sp, res)?;
             ctx.notify_table_write(&schema, 1);
             Ok(Some(Out::affected(1, None, tx.read_ts)))
         }
@@ -973,7 +1313,7 @@ pub(crate) async fn try_execute_fast_single_write_standalone(
         // Let the regular path run once to validate & warm the cached schema.
         return Ok(None);
     };
-    if !is_pk_target_eligible(&schema, where_col, true) {
+    if !is_update_pk_eligible(&schema, where_col) {
         return Ok(None);
     }
     catalog.table_locks.check(tid, eff_db, table, true)?;
@@ -982,7 +1322,11 @@ pub(crate) async fn try_execute_fast_single_write_standalone(
     let Ok(Some(resolved)) = resolve_assigns(&schema, pk_ci, assigns, params) else {
         return Ok(None);
     };
-    let Some(patches) = build_inplace_patches(&schema, &resolved) else {
+    let untouched_on_update = collect_untouched_on_update_cols(&schema, &resolved);
+    if update_touches_unique_index(&schema, &resolved, &untouched_on_update) {
+        return Ok(None);
+    }
+    let Some(patches) = build_inplace_patches(&schema, &resolved, &untouched_on_update) else {
         return Ok(None);
     };
     let Some(raw_pk) = pk_val.eval(params) else { return Ok(None); };
@@ -1055,11 +1399,17 @@ pub(crate) async fn try_execute_fast_single_write_standalone(
     let Some(raw) = engine.get_raw(&row_key, vis_lsn).await? else {
         return Ok(Some(Out::affected(0, None, vis_lsn)));
     };
-    let Some(patched) = simpledb_common::codec::patch_encoded_row(
+    let stmt_micros = crate::qos::STATEMENT_MICROS
+        .try_with(|m| *m)
+        .unwrap_or_else(|_| chrono::Utc::now().timestamp_micros());
+    let Some(patched) = apply_inplace_patches_with_on_update(
         &raw,
-        schema.columns.len(),
+        &schema,
         &patches,
-    )? else {
+        &untouched_on_update,
+        stmt_micros,
+    )?
+    else {
         return Ok(None);
     };
     let changed = u64::from(patched != raw);
@@ -1116,7 +1466,7 @@ pub(crate) async fn try_execute_fast_single_write_direct(
     match &tpl.kind {
         FastWriteKind::Insert { db, table, columns, values } => {
             let eff_db = db.as_deref().unwrap_or(database);
-            if crate::session::has_temp_table(eff_db, table) {
+            if crate::session::has_temp_table(eff_db, table) || tpl.is_unsupported(tid, eff_db, ep) {
                 return Ok(None);
             }
             let Some(schema) = tpl.cached_schema(tid, eff_db, ep).or_else(|| {
@@ -1126,23 +1476,24 @@ pub(crate) async fn try_execute_fast_single_write_direct(
             }) else {
                 return Ok(None);
             };
-            if !schema_is_fast_write_safe(&schema, true)
-                || schema.has_implicit_rowid
-                || schema.primary_key.is_empty()
-                || !schema.indexes.is_empty()
-            {
+            if !schema_is_fast_insert_direct_safe(&schema) {
                 return Ok(None);
             }
             catalog.table_locks.check(tid, eff_db, table, true)?;
             tenant.check_privilege(eff_db, Some(table), P::Insert)?;
             let Some((targets, provided)) =
-                resolve_insert_targets_and_provided(&schema, columns, values.len(), false)
+                resolve_insert_targets_and_provided(&schema, columns, values.len(), false, false)
             else {
                 return Ok(None);
             };
-            let Some(row) = build_single_insert_row(&schema, &targets, &provided, values, params)? else {
+            let Some(row) =
+                build_single_insert_row_base(&schema, &targets, &provided, values, params)?
+            else {
                 return Ok(None);
             };
+            if schema.pk_col_indices().into_iter().any(|pi| row[pi].is_null()) {
+                return Ok(None);
+            }
             if row
                 .iter()
                 .any(|v| datum_exceeds_inline(v, schema.blob_inline_threshold_bytes))
@@ -1175,7 +1526,7 @@ pub(crate) async fn try_execute_fast_single_write_direct(
         }
         FastWriteKind::UpdatePk { db, table, assigns, where_col, pk_val } => {
             let eff_db = db.as_deref().unwrap_or(database);
-            if crate::session::has_temp_table(eff_db, table) {
+            if crate::session::has_temp_table(eff_db, table) || tpl.is_unsupported(tid, eff_db, ep) {
                 return Ok(None);
             }
             let Some(schema) = tpl.cached_schema(tid, eff_db, ep).or_else(|| {
@@ -1185,7 +1536,7 @@ pub(crate) async fn try_execute_fast_single_write_direct(
             }) else {
                 return Ok(None);
             };
-            if !is_pk_target_eligible(&schema, where_col, true) {
+            if !is_update_pk_eligible(&schema, where_col) {
                 return Ok(None);
             }
             catalog.table_locks.check(tid, eff_db, table, true)?;
@@ -1194,9 +1545,34 @@ pub(crate) async fn try_execute_fast_single_write_direct(
             let Ok(Some(resolved)) = resolve_assigns(&schema, pk_ci, assigns, params) else {
                 return Ok(None);
             };
-            let Some(patches) = build_inplace_patches(&schema, &resolved) else {
+            let untouched_on_update = collect_untouched_on_update_cols(&schema, &resolved);
+            if update_touches_unique_index(&schema, &resolved, &untouched_on_update) {
+                return Ok(None);
+            }
+            let Some(mut patches) = build_inplace_patches(&schema, &resolved, &untouched_on_update)
+            else {
                 return Ok(None);
             };
+            let guaranteed_change = !untouched_on_update.is_empty()
+                && patches_guarantee_row_change(&patches);
+            if !untouched_on_update.is_empty() {
+                // Leader-side `AtomicUpdate` cannot inspect `old == new` before applying
+                // `SetDatum` patches; only inject `ON UPDATE CURRENT_TIMESTAMP` on this 0/1-hop
+                // path when an explicit non-null nonzero `IntDelta` guarantees the row changes.
+                // Otherwise fall back cleanly to `execute_fast_write` for exact MySQL no-op semantics.
+                if !guaranteed_change {
+                    return Ok(None);
+                }
+                let stmt_micros = crate::qos::STATEMENT_MICROS
+                    .try_with(|m| *m)
+                    .unwrap_or_else(|_| chrono::Utc::now().timestamp_micros());
+                for &ci in &untouched_on_update {
+                    patches.push(simpledb_common::codec::RowColPatch::SetDatum {
+                        col_idx: ci as u16,
+                        value: eval_on_update_ts(&schema.columns[ci], stmt_micros),
+                    });
+                }
+            }
             let Some(raw_pk) = pk_val.eval(params) else { return Ok(None); };
             if raw_pk.is_null() {
                 return Ok(None);
@@ -1242,7 +1618,12 @@ pub(crate) async fn try_execute_fast_single_write_direct(
                     engine.record_table_write_ts(tid, schema.table_id, lsn);
                     engine.bump_copr_epoch();
                 }
-                return Ok(Some(Out::affected(aff, None, lsn)));
+                let mut out = Out::affected(aff, None, lsn);
+                if guaranteed_change {
+                    crate::session::record_rows_changed(aff);
+                    out.rows_changed = Some(aff);
+                }
+                return Ok(Some(out));
             }
             Ok(None)
         }
@@ -1471,14 +1852,7 @@ pub(crate) async fn try_execute_fast_batch_insert_direct(
     let Some(schema) = catalog.get_table_cached(tid, eff_db, &batch.table) else {
         return Ok(None);
     };
-    if !schema_is_fast_batch_safe(&schema)
-        || schema.has_implicit_rowid
-        || schema.primary_key.is_empty()
-        || !schema
-            .indexes
-            .iter()
-            .all(|idx| matches!(idx.kind, simpledb_catalog::IndexKind::BTree))
-    {
+    if !schema_is_fast_batch_direct_safe(&schema) {
         return Ok(None);
     }
     let est_idx_writes = batch.rows.len().saturating_mul(schema.indexes.len());
@@ -1489,7 +1863,7 @@ pub(crate) async fn try_execute_fast_batch_insert_direct(
     tenant.check_privilege(eff_db, Some(&batch.table), P::Insert)?;
     let has_gen = schema.has_generated_columns();
     let Some((targets, provided, missing_defaults)) =
-        resolve_batch_targets_and_defaults(&schema, &batch.columns, batch.rows[0].len())?
+        resolve_batch_targets_and_defaults(&schema, &batch.columns, batch.rows[0].len(), true)?
     else {
         return Ok(None);
     };
@@ -1523,8 +1897,14 @@ pub(crate) async fn try_execute_fast_batch_insert_direct(
         for (&ci, val) in targets.iter().zip(in_row.iter()) {
             row[ci] = cast_column_dml(val, &schema.columns[ci])?;
         }
-        for (i, def_v) in &missing_defaults {
-            row[*i] = def_v.clone();
+        for def in &missing_defaults {
+            match def {
+                BatchMissingDefault::Fixed(i, v) => row[*i] = v.clone(),
+                BatchMissingDefault::Dynamic(i) => {
+                    let col = &schema.columns[*i];
+                    row[*i] = cast_column_dml(&default_column_value(col)?, col)?;
+                }
+            }
         }
         if has_gen {
             populate_generated_columns(&schema, &mut row)?;
@@ -1624,112 +2004,30 @@ pub(crate) async fn execute_fast_batch_insert(
     let ctx = &lctx;
     ctx.priv_check(ctx.database, Some(&batch.table), P::Insert)?;
     let schema = ctx.need_tbl_dml(ctx.database, &batch.table, tx).await?;
-    if !schema_is_fast_batch_safe(&schema)
-        || schema.has_implicit_rowid
-        || schema.primary_key.is_empty()
-    {
+    if !schema_is_fast_batch_safe(&schema) || schema.primary_key.is_empty() {
         return Ok(None);
     }
     let has_gen = schema.has_generated_columns();
+    let has_ai = schema
+        .columns
+        .iter()
+        .any(|c| c.generated.is_none() && c.auto_increment);
+    let has_unique = schema.indexes.iter().any(|i| i.is_unique);
     let Some((targets, provided, missing_defaults)) =
-        resolve_batch_targets_and_defaults(&schema, &batch.columns, batch.rows[0].len())?
+        resolve_batch_targets_and_defaults(&schema, &batch.columns, batch.rows[0].len(), true)?
     else {
         return Ok(None);
     };
     let ncols = schema.columns.len();
-    ctx.check_storage_quota(0)?;
-    let pk_cols = schema.pk_col_indices();
-    let mut prepared: Vec<(Row, Bytes, Bytes)> = Vec::with_capacity(batch.rows.len());
-    let mut seen_epks: HashSet<Bytes> = HashSet::with_capacity(batch.rows.len());
-    let mut all_inline = true;
-    for in_row in &batch.rows {
-        ctx.check_timeout()?;
-        let mut row = vec![D::Null; ncols];
-        for (&ci, val) in targets.iter().zip(in_row.iter()) {
-            row[ci] = cast_column_dml(val, &schema.columns[ci])?;
-        }
-        for (i, def_v) in &missing_defaults {
-            row[*i] = def_v.clone();
-        }
-        if has_gen {
-            populate_generated_columns(&schema, &mut row)?;
-        }
-        if all_inline {
-            all_inline = !row
-                .iter()
-                .any(|v| datum_exceeds_inline(v, schema.blob_inline_threshold_bytes));
-        }
-        validate_insert_row(&schema, &row, &provided)?;
-        if pk_cols.iter().any(|&pi| row[pi].is_null()) {
-            return Err(DbError::NotNullViolation("PRIMARY".into()));
-        }
-        let epk = encode_table_pk_suffix(&schema, &row);
-        if !seen_epks.insert(epk.clone()) {
-            return Err(DbError::DuplicateKey("PRIMARY".into()));
-        }
-        let rk = ctx.row_key(schema.table_id, &epk);
-        prepared.push((row, epk, rk));
-    }
-    let mut sorted_rks: Vec<Bytes> = prepared.iter().map(|(_, _, rk)| rk.clone()).collect();
-    sorted_rks.sort();
-    for rk in sorted_rks {
-        tx.acquire_lock(ctx.lock_mgr, rk, Lm::Exclusive).await?;
-    }
-    let mut probe_keys: Vec<Bytes> = Vec::with_capacity(prepared.len());
-    for (_, _, rk) in &prepared {
-        match tx.write_buffer.get_async(rk).await? {
-            Some(Some(_)) => return Err(DbError::DuplicateKey("PRIMARY".into())),
-            Some(None) => {}
-            None => probe_keys.push(rk.clone()),
-        }
-    }
-    if !probe_keys.is_empty()
-        && !(all_inline && tx.defer_batch_insert_if_supported(ctx.engine, probe_keys.len()))
-    {
-        let scan_ts = tx.dml_scan_ts(ctx.engine);
-        let existing = ctx.scoped.multi_get(&probe_keys, scan_ts).await?;
-        if existing.iter().any(Option::is_some) {
-            return Err(DbError::DuplicateKey("PRIMARY".into()));
-        }
-    }
-    // Batch-prewarm PathDict once across all rows for any JSON inverted index so per-row
-    // index maintenance hits `fast_read` with zero `alloc_mu` contention.
-    let tid = ctx.scoped.tenant_id();
-    for idx in &schema.indexes {
-        if let simpledb_catalog::IndexKind::Inverted(opts) = &idx.kind
-            && let Some(ci) = idx.columns.first().and_then(|n| schema.column_index(n))
-        {
-            let mut distinct_paths: HashSet<String> = HashSet::new();
-            for (row, _, _) in &prepared {
-                if let D::Jsonb(jb) = &row[ci] {
-                    for (p, _) in jb.extract_leaves(opts.max_depth, &opts.exclude_paths) {
-                        distinct_paths.insert(p);
-                    }
-                }
-            }
-            if !distinct_paths.is_empty() {
-                let refs: Vec<&str> = distinct_paths.iter().map(String::as_str).collect();
-                let _ = ctx
-                    .catalog
-                    .get_or_alloc_path_ids_batch(tid, schema.table_id, idx.index_id, &refs)
-                    .await?;
-            }
-        }
-    }
-    let simple_btree_fast = all_inline
-        && schema.indexes.iter().all(|idx| {
-            !idx.is_unique
-                && matches!(idx.kind, simpledb_catalog::IndexKind::BTree)
-                && !idx.has_prefix()
-                && !idx.has_desc()
-                && idx.columns.len() == 1
-        });
-    let mut wb = 0u64;
-    let aff = prepared.len() as u64;
-    if simple_btree_fast {
-        // Pre-resolve single-column non-unique BTree index metadata once per batch.
-        let mut btree_specs: Vec<(u32, usize, simpledb_common::Collation, bool)> =
-            Vec::with_capacity(schema.indexes.len());
+    // Pre-resolve single-column non-unique BTree index metadata once per batch before savepoint.
+    let btree_specs_opt = if schema.indexes.iter().all(|idx| {
+        !idx.is_unique
+            && matches!(idx.kind, simpledb_catalog::IndexKind::BTree)
+            && !idx.has_prefix()
+            && !idx.has_desc()
+            && idx.columns.len() == 1
+    }) {
+        let mut specs = Vec::with_capacity(schema.indexes.len());
         for idx in &schema.indexes {
             let Some(ci) = schema.column_index(&idx.columns[0]) else {
                 return Ok(None);
@@ -1737,43 +2035,161 @@ pub(crate) async fn execute_fast_batch_insert(
             let cc = schema.columns[ci].collation;
             let norm_str = matches!(schema.columns[ci].data_type, Dt::Varchar(_) | Dt::Text)
                 && cc.normalizes_keys();
-            btree_specs.push((idx.index_id, ci, cc, norm_str));
+            specs.push((idx.index_id, ci, cc, norm_str));
         }
-        let mut idx_val_buf = [D::Null];
-        for (row, epk, rk) in prepared {
-            ctx.check_timeout()?;
-            if wb > 0 { ctx.check_storage_quota(wb)?; }
-            for &(iid, ci, cc, norm_str) in &btree_specs {
-                let (ik, val_bytes) = encode_simple_btree_entry(
-                    tid,
-                    schema.table_id,
-                    iid,
-                    &row[ci],
-                    cc,
-                    norm_str,
-                    &epk,
-                    &mut idx_val_buf,
-                );
-                tx.put_with_baseline(ctx.engine, ctx.scoped, ctx.lock_mgr, ik, val_bytes, None)
-                    .await?;
-            }
-            let pay = simpledb_common::codec::try_encode_row_inline_ref(&row)?;
-            let d = pay.len() as u64;
-            tx.put_with_baseline(ctx.engine, ctx.scoped, ctx.lock_mgr, rk, pay, None)
-                .await?;
-            wb = wb.saturating_add(d);
-        }
+        Some(specs)
     } else {
-        for (row, epk, _) in prepared {
+        None
+    };
+    ctx.check_storage_quota(0)?;
+    let pk_cols = schema.pk_col_indices();
+    let aff = batch.rows.len() as u64;
+    let sp = tx.savepoint();
+    let res: Res<Option<u64>> = async {
+        let mut prepared: Vec<(Row, Bytes, Bytes)> = Vec::with_capacity(batch.rows.len());
+        let mut seen_epks: HashSet<Bytes> = HashSet::with_capacity(batch.rows.len());
+        let mut all_inline = true;
+        let (mut first_gen, mut last_exp) = (None, None);
+        for in_row in &batch.rows {
             ctx.check_timeout()?;
-            if wb > 0 { ctx.check_storage_quota(wb)?; }
-            let d = write_row_and_indexes_with_epk(ctx, tx, &schema, &row, None, Some(&epk)).await?.max(0) as u64;
-            wb = wb.saturating_add(d);
+            let mut row = vec![D::Null; ncols];
+            for (&ci, val) in targets.iter().zip(in_row.iter()) {
+                row[ci] = cast_column_dml(val, &schema.columns[ci])?;
+            }
+            for def in &missing_defaults {
+                match def {
+                    BatchMissingDefault::Fixed(i, v) => row[*i] = v.clone(),
+                    BatchMissingDefault::Dynamic(i) => {
+                        let col = &schema.columns[*i];
+                        row[*i] = cast_column_dml(&default_column_value(col)?, col)?;
+                    }
+                }
+            }
+            if has_ai {
+                populate_auto_inc_for_row(
+                    ctx,
+                    tx,
+                    &schema,
+                    &mut row,
+                    &mut first_gen,
+                    &mut last_exp,
+                )
+                .await?;
+            }
+            if has_gen {
+                populate_generated_columns(&schema, &mut row)?;
+            }
+            if all_inline {
+                all_inline = !row
+                    .iter()
+                    .any(|v| datum_exceeds_inline(v, schema.blob_inline_threshold_bytes));
+            }
+            validate_insert_row(&schema, &row, &provided)?;
+            if pk_cols.iter().any(|&pi| row[pi].is_null()) {
+                return Err(DbError::NotNullViolation("PRIMARY".into()));
+            }
+            let epk = encode_table_pk_suffix(&schema, &row);
+            if !seen_epks.insert(epk.clone()) {
+                return Err(DbError::DuplicateKey("PRIMARY".into()));
+            }
+            let rk = ctx.row_key(schema.table_id, &epk);
+            prepared.push((row, epk, rk));
         }
+        let mut sorted_rks: Vec<Bytes> = prepared.iter().map(|(_, _, rk)| rk.clone()).collect();
+        sorted_rks.sort();
+        for rk in sorted_rks {
+            tx.acquire_lock(ctx.lock_mgr, rk, Lm::Exclusive).await?;
+        }
+        let mut probe_keys: Vec<Bytes> = Vec::with_capacity(prepared.len());
+        for (_, _, rk) in &prepared {
+            match tx.write_buffer.get_async(rk).await? {
+                Some(Some(_)) => return Err(DbError::DuplicateKey("PRIMARY".into())),
+                Some(None) => {}
+                None => probe_keys.push(rk.clone()),
+            }
+        }
+        let can_defer_batch = all_inline
+            && !has_unique
+            && tx.write_buffer.catalog_write_count() == 0;
+        if !probe_keys.is_empty()
+            && !(can_defer_batch && tx.defer_batch_insert_if_supported(ctx.engine, probe_keys.len()))
+        {
+            let scan_ts = tx.dml_scan_ts(ctx.engine);
+            let existing = ctx.scoped.multi_get(&probe_keys, scan_ts).await?;
+            if existing.iter().any(Option::is_some) {
+                return Err(DbError::DuplicateKey("PRIMARY".into()));
+            }
+        }
+        // Batch-prewarm PathDict once across all rows for any JSON inverted index so per-row
+        // index maintenance hits `fast_read` with zero `alloc_mu` contention.
+        let tid = ctx.scoped.tenant_id();
+        for idx in &schema.indexes {
+            if let simpledb_catalog::IndexKind::Inverted(opts) = &idx.kind
+                && let Some(ci) = idx.columns.first().and_then(|n| schema.column_index(n))
+            {
+                let mut distinct_paths: HashSet<String> = HashSet::new();
+                for (row, _, _) in &prepared {
+                    if let D::Jsonb(jb) = &row[ci] {
+                        for (p, _) in jb.extract_leaves(opts.max_depth, &opts.exclude_paths) {
+                            distinct_paths.insert(p);
+                        }
+                    }
+                }
+                if !distinct_paths.is_empty() {
+                    let refs: Vec<&str> = distinct_paths.iter().map(String::as_str).collect();
+                    let _ = ctx
+                        .catalog
+                        .get_or_alloc_path_ids_batch(tid, schema.table_id, idx.index_id, &refs)
+                        .await?;
+                }
+            }
+        }
+        let mut wb = 0u64;
+        if all_inline
+            && let Some(btree_specs) = &btree_specs_opt
+        {
+            let mut idx_val_buf = [D::Null];
+            for (row, epk, rk) in prepared {
+                ctx.check_timeout()?;
+                if wb > 0 { ctx.check_storage_quota(wb)?; }
+                for &(iid, ci, cc, norm_str) in btree_specs {
+                    let (ik, val_bytes) = encode_simple_btree_entry(
+                        tid,
+                        schema.table_id,
+                        iid,
+                        &row[ci],
+                        cc,
+                        norm_str,
+                        &epk,
+                        &mut idx_val_buf,
+                    );
+                    tx.put_with_baseline(ctx.engine, ctx.scoped, ctx.lock_mgr, ik, val_bytes, None)
+                        .await?;
+                }
+                let pay = simpledb_common::codec::try_encode_row_inline_ref(&row)?;
+                let d = pay.len() as u64;
+                tx.put_with_baseline(ctx.engine, ctx.scoped, ctx.lock_mgr, rk, pay, None)
+                    .await?;
+                wb = wb.saturating_add(d);
+            }
+        } else {
+            for (row, epk, _) in prepared {
+                ctx.check_timeout()?;
+                if wb > 0 { ctx.check_storage_quota(wb)?; }
+                let d = write_row_and_indexes_with_epk(ctx, tx, &schema, &row, None, Some(&epk)).await?.max(0) as u64;
+                wb = wb.saturating_add(d);
+            }
+        }
+        if wb > 0 { ctx.check_storage_quota(wb)?; }
+        Ok(first_gen.or(last_exp))
     }
-    if wb > 0 { ctx.check_storage_quota(wb)?; }
+    .await;
+    let lid = finish_sp(tx, sp, res)?;
     ctx.notify_table_write(&schema, aff);
-    Ok(Some(Out::affected(aff, None, tx.read_ts)))
+    if let Some(id) = lid {
+        crate::session::set_last_insert_id(id);
+    }
+    Ok(Some(Out::affected(aff, lid, tx.read_ts)))
 }
 
 #[cfg(test)]
@@ -1827,5 +2243,126 @@ mod fast_batch_tests {
         // Expressions / placeholders fall back
         assert!(try_parse_fast_batch_insert("INSERT INTO t VALUES (1, 1+2), (2, 3)").is_none());
         assert!(try_parse_fast_batch_insert("INSERT INTO t VALUES (?, 'a'), (?, 'b')").is_none());
+    }
+
+    #[test]
+    fn per_operation_fast_write_eligibility_guards_business_tables_and_unsafe_features() {
+        use simpledb_catalog::{ColumnDef, GeneratedColumnDef, IndexDef, IndexKind, IndexState, TableSchema};
+        use simpledb_common::{Collation, DataType};
+
+        let mk_col = |id: u16, name: &str, dt: DataType, ai: bool, on_upd: Option<u8>| ColumnDef {
+            col_id: id,
+            name: name.into(),
+            data_type: dt,
+            declared_type: None,
+            nullable: false,
+            default_expr_sql: None,
+            on_update_precision: on_upd,
+            auto_increment: ai,
+            generated: None,
+            collation: Collation::Utf8mb4Bin,
+            comment: None,
+        };
+        let mut s = TableSchema {
+            default_collation: Collation::Utf8mb4Bin,
+            table_id: 1,
+            db_id: 1,
+            name: "biz".into(),
+            next_col_id: 6,
+            columns: vec![
+                mk_col(1, "id", DataType::BigInt, true, None),
+                mk_col(2, "sku", DataType::Varchar(Some(64)), false, None),
+                mk_col(3, "qty", DataType::BigInt, false, None),
+                mk_col(4, "note", DataType::Varchar(Some(64)), false, None),
+                mk_col(5, "updated_at", DataType::TimestampFsp(3), false, Some(3)),
+            ],
+            primary_key: vec!["id".into()],
+            has_implicit_rowid: false,
+            indexes: vec![IndexDef {
+                index_id: 1,
+                name: "uk_sku".into(),
+                columns: vec!["sku".into()],
+                is_unique: true,
+                is_global: false,
+                kind: IndexKind::BTree,
+                state: IndexState::Ready,
+                col_desc: vec![],
+                prefix_lens: vec![],
+                visible: true,
+            }],
+            foreign_keys: vec![],
+            check_constraints: vec![],
+            has_inbound_fks: false,
+            has_triggers: false,
+            next_index_id: 2,
+            blob_inline_threshold_bytes: 4096,
+            partition: None,
+            schema_version: 1,
+            partition_group: None,
+            comment: None,
+            created_at_unix: 0,
+        };
+
+        // Business table with AUTO_INCREMENT + ON UPDATE + UNIQUE is eligible for all FastWrite ops!
+        assert!(schema_is_fast_insert_safe(&s));
+        assert!(schema_is_fast_batch_safe(&s));
+        assert!(is_update_pk_eligible(&s, "id"));
+        assert!(is_delete_pk_eligible(&s, "id"));
+
+        // UPDATE touching non-unique `qty`/`note` does NOT touch unique index; touching `sku` DOES!
+        let r_safe = vec![ResolvedAssign::Delta(2, 1, false)];
+        let untouched = collect_untouched_on_update_cols(&s, &r_safe);
+        assert_eq!(untouched, vec![4]);
+        assert!(!update_touches_unique_index(&s, &r_safe, &untouched));
+        let patches = build_inplace_patches(&s, &r_safe, &untouched).expect("in-place patch ok");
+        assert!(patches_guarantee_row_change(&patches));
+
+        let v_x = D::String("X".into());
+        let r_sku = vec![ResolvedAssign::Val(1, &v_x)];
+        assert!(update_touches_unique_index(&s, &r_sku, &untouched));
+
+        // Explicit assignment to `updated_at` removes it from `untouched_on_update`
+        let v_ok = D::String("ok".into());
+        let v_ts = D::Timestamp(1_700_000_000_000_000);
+        let r_explicit_ts = vec![
+            ResolvedAssign::Val(3, &v_ok),
+            ResolvedAssign::Val(4, &v_ts),
+        ];
+        assert!(collect_untouched_on_update_cols(&s, &r_explicit_ts).is_empty());
+
+        // Strict guards: triggers, FKs, CHECK, virtual generated, Functional/MultiValued indexes MUST fail
+        let mut with_trig = s.clone();
+        with_trig.has_triggers = true;
+        assert!(!schema_is_fast_insert_safe(&with_trig));
+        assert!(!schema_is_fast_update_safe(&with_trig));
+        assert!(!schema_is_fast_delete_safe(&with_trig));
+        assert!(!schema_is_fast_batch_safe(&with_trig));
+
+        let mut with_virt = s.clone();
+        with_virt.columns[3].generated = Some(GeneratedColumnDef {
+            expr_sql: "UPPER(sku)".into(),
+            stored: false,
+        });
+        assert!(!schema_is_fast_insert_safe(&with_virt));
+        assert!(!schema_is_fast_update_safe(&with_virt));
+        assert!(!schema_is_fast_delete_safe(&with_virt));
+        assert!(!schema_is_fast_batch_safe(&with_virt));
+
+        s.indexes.push(IndexDef {
+            index_id: 2,
+            name: "idx_func".into(),
+            columns: vec![],
+            is_unique: false,
+            is_global: false,
+            kind: IndexKind::Functional { expr_sql: "LOWER(sku)".into() },
+            state: IndexState::Ready,
+            col_desc: vec![],
+            prefix_lens: vec![],
+            visible: true,
+        });
+        assert!(!schema_is_fast_insert_safe(&s));
+        assert!(!schema_is_fast_update_safe(&s));
+        assert!(!schema_is_fast_delete_safe(&s));
+        assert!(!schema_is_fast_batch_safe(&s));
     }
 }

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use simpledb_catalog::{CatalogManager, TenantRegistry};
 use simpledb_common::config::{ObjectStoreConfig, StorageConfig, TxnConfig};
-use simpledb_common::{Datum, Durability, TenantContext};
+use simpledb_common::{Datum, DbError, Durability, IsolationLevel, TenantContext};
 use simpledb_sql::{QueryRequestOpts, SqlEngine};
 use simpledb_storage::{PrimaryStorage, StorageEngine};
 use simpledb_txn::TxnManager;
@@ -1913,4 +1913,379 @@ async fn phase4_wide_table_80_cols_pax_selection_and_fast_vec_agg_e2e() {
         assert_eq!(row[0], Datum::Int64(expected_id));
     }
     storage.graceful_shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn fast_write_business_tables_autoinc_on_update_and_unique_indexes() {
+    let (_dir, sql, t) = setup_sql().await;
+    let sid = sql.sessions.open(&t).unwrap();
+    let run_s = |s: &str, params: &[Datum]| {
+        let (sql, t, s, params) = (sql.clone(), t.clone(), s.to_owned(), params.to_vec());
+        async move {
+            let mut opts = default_opts();
+            opts.session_id = Some(sid);
+            sql.execute(&t, opts, &s, &params).await
+        }
+    };
+
+    // Real business table: AUTO_INCREMENT PK + UNIQUE index + nullable UNIQUE + DEFAULTs + ON UPDATE CURRENT_TIMESTAMP(3)
+    run_s(
+        "CREATE TABLE orders ( \
+            id BIGINT PRIMARY KEY AUTO_INCREMENT, \
+            sku VARCHAR(64) NOT NULL, \
+            ext_ref VARCHAR(64), \
+            qty BIGINT NOT NULL DEFAULT 0, \
+            note VARCHAR(128) NOT NULL DEFAULT 'init', \
+            updated_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3), \
+            UNIQUE KEY uk_sku (sku), \
+            UNIQUE KEY uk_ext (ext_ref) \
+        )",
+        &[],
+    )
+    .await
+    .unwrap();
+
+    // 1. Single-row INSERT via FastWriteTemplate: omitted auto_inc, NULL auto_inc, 0 auto_inc, explicit jump
+    let r1 = run_s(
+        "INSERT INTO orders (sku, ext_ref, qty) VALUES (?, ?, ?)",
+        &[Datum::String("SKU-1".into()), Datum::Null, Datum::Int64(10)],
+    )
+    .await
+    .unwrap();
+    assert_eq!(r1.rows_affected, 1);
+    assert_eq!(r1.last_insert_id, Some(1));
+    assert_eq!(
+        run_s("SELECT LAST_INSERT_ID()", &[]).await.unwrap().rows,
+        vec![vec![Datum::UInt64(1)]]
+    );
+
+    // Repeat same template with NULL ext_ref (multiple NULLs allowed in UNIQUE!)
+    let r2 = run_s(
+        "INSERT INTO orders (sku, ext_ref, qty) VALUES (?, ?, ?)",
+        &[Datum::String("SKU-2".into()), Datum::Null, Datum::Int64(20)],
+    )
+    .await
+    .unwrap();
+    assert_eq!(r2.last_insert_id, Some(2));
+
+    // Explicit NULL and 0 trigger AUTO_INCREMENT
+    let r3 = run_s(
+        "INSERT INTO orders (id, sku, ext_ref, qty) VALUES (?, ?, ?, ?)",
+        &[Datum::Null, Datum::String("SKU-3".into()), Datum::String("EXT-3".into()), Datum::Int64(30)],
+    )
+    .await
+    .unwrap();
+    assert_eq!(r3.last_insert_id, Some(3));
+    let r4 = run_s(
+        "INSERT INTO orders (id, sku, ext_ref, qty) VALUES (?, ?, ?, ?)",
+        &[Datum::Int64(0), Datum::String("SKU-4".into()), Datum::String("EXT-4".into()), Datum::Int64(40)],
+    )
+    .await
+    .unwrap();
+    assert_eq!(r4.last_insert_id, Some(4));
+
+    // Explicit positive jump advances counter; next auto-gen gets 51
+    let r50 = run_s(
+        "INSERT INTO orders (id, sku, ext_ref, qty) VALUES (?, ?, ?, ?)",
+        &[Datum::Int64(50), Datum::String("SKU-50".into()), Datum::Null, Datum::Int64(50)],
+    )
+    .await
+    .unwrap();
+    assert_eq!(r50.last_insert_id, Some(50));
+    let r51 = run_s(
+        "INSERT INTO orders (sku, ext_ref, qty) VALUES (?, ?, ?)",
+        &[Datum::String("SKU-51".into()), Datum::Null, Datum::Int64(51)],
+    )
+    .await
+    .unwrap();
+    assert_eq!(r51.last_insert_id, Some(51));
+
+    // Duplicate UNIQUE key on single-row FastWrite INSERT must fail cleanly
+    let dup_ins = run_s(
+        "INSERT INTO orders (sku, ext_ref, qty) VALUES (?, ?, ?)",
+        &[Datum::String("SKU-1".into()), Datum::Null, Datum::Int64(99)],
+    )
+    .await;
+    assert!(matches!(dup_ins, Err(DbError::DuplicateKey(_))));
+
+    // 2. Multi-row literal BatchInsert via FastBatchInsert with AUTO_INCREMENT + explicit jump + UNIQUE
+    let rb = run_s(
+        "INSERT INTO orders (id, sku, ext_ref, qty) VALUES \
+            (NULL, 'SKU-B1', 'EXT-B1', 1), \
+            (0, 'SKU-B2', NULL, 2), \
+            (100, 'SKU-B3', NULL, 3), \
+            (NULL, 'SKU-B4', 'EXT-B4', 4)",
+        &[],
+    )
+    .await
+    .unwrap();
+    assert_eq!(rb.rows_affected, 4);
+    assert_eq!(rb.last_insert_id, Some(53)); // 52 was consumed by failed dup_ins, next is 53 (or >= 52)
+    let b_rows = run_s(
+        "SELECT id, sku, note FROM orders WHERE sku LIKE 'SKU-B%' ORDER BY id",
+        &[],
+    )
+    .await
+    .unwrap()
+    .rows;
+    assert_eq!(b_rows.len(), 4);
+    let b1_id = b_rows[0][0].as_i64().unwrap();
+    assert_eq!(rb.last_insert_id, Some(b1_id as u64));
+    assert_eq!(b_rows[1][0], Datum::Int64(b1_id + 1));
+    assert_eq!(b_rows[2][0], Datum::Int64(100));
+    assert_eq!(b_rows[3][0], Datum::Int64(101));
+    assert_eq!(b_rows[0][2], Datum::String("init".into()));
+    assert_eq!(
+        run_s("SELECT LAST_INSERT_ID()", &[]).await.unwrap().rows,
+        vec![vec![Datum::UInt64(b1_id as u64)]]
+    );
+
+    // BatchInsert with intra-batch UNIQUE duplicate must reject whole batch atomically
+    let dup_batch = run_s(
+        "INSERT INTO orders (sku, qty) VALUES ('SKU-DUP-X', 1), ('SKU-DUP-X', 2)",
+        &[],
+    )
+    .await;
+    assert!(matches!(dup_batch, Err(DbError::DuplicateKey(_))));
+    assert!(
+        run_s("SELECT id FROM orders WHERE sku = 'SKU-DUP-X'", &[])
+            .await
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+
+    // NO_AUTO_VALUE_ON_ZERO stores explicit 0
+    run_s("SET sql_mode = 'NO_AUTO_VALUE_ON_ZERO'", &[]).await.unwrap();
+    run_s(
+        "INSERT INTO orders (id, sku, qty) VALUES (?, ?, ?)",
+        &[Datum::Int64(0), Datum::String("SKU-ZERO".into()), Datum::Int64(0)],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        run_s("SELECT id FROM orders WHERE sku = 'SKU-ZERO'", &[]).await.unwrap().rows,
+        vec![vec![Datum::Int64(0)]]
+    );
+    run_s("SET sql_mode = 'STRICT_TRANS_TABLES'", &[]).await.unwrap();
+
+    // 3. UPDATE ... WHERE pk = ? with untouched UNIQUE + ON UPDATE CURRENT_TIMESTAMP(3)
+    // First pin updated_at to an explicit historical timestamp via FastWrite override!
+    let pinned_ts = "2024-01-02 03:04:05.123";
+    run_s(
+        "UPDATE orders SET note = ?, updated_at = ? WHERE id = ?",
+        &[Datum::String("pinned".into()), Datum::String(pinned_ts.into()), Datum::Int64(1)],
+    )
+    .await
+    .unwrap();
+    let ts_before = run_s("SELECT updated_at, note, qty FROM orders WHERE id = 1", &[])
+        .await
+        .unwrap()
+        .rows[0][0]
+        .clone();
+    assert_eq!(ts_before.to_string_lossy().as_deref(), Some("2024-01-02 03:04:05.123000"));
+
+    // No-op UPDATE (assigning same value 'pinned'): updated_at MUST NOT change & rows_changed == 0!
+    // Run twice to exercise both execute_fast_write (cold) and standalone direct fast write (warm).
+    for _ in 0..2 {
+        let noop = run_s(
+            "UPDATE orders SET note = ? WHERE id = ?",
+            &[Datum::String("pinned".into()), Datum::Int64(1)],
+        )
+        .await
+        .unwrap();
+        assert_eq!(noop.rows_affected, 1);
+        assert_eq!(noop.rows_changed, Some(0));
+        let ts_after_noop = run_s("SELECT updated_at FROM orders WHERE id = 1", &[])
+            .await
+            .unwrap()
+            .rows[0][0]
+            .clone();
+        assert_eq!(
+            ts_after_noop, ts_before,
+            "ON UPDATE CURRENT_TIMESTAMP must NOT fire when row values are unchanged"
+        );
+    }
+
+    // Real UPDATE changing qty (IntDelta) + note (varlen SetDatum): ON UPDATE MUST fire!
+    for step in 1..=2i64 {
+        let upd = run_s(
+            "UPDATE orders SET qty = qty + ?, note = ? WHERE id = ?",
+            &[Datum::Int64(5), Datum::String(format!("step-{step}-longer-note")), Datum::Int64(1)],
+        )
+        .await
+        .unwrap();
+        assert_eq!(upd.rows_affected, 1);
+        assert_eq!(upd.rows_changed, Some(1));
+    }
+    let after_upd = run_s("SELECT qty, note, updated_at FROM orders WHERE id = 1", &[])
+        .await
+        .unwrap()
+        .rows;
+    assert_eq!(after_upd[0][0], Datum::Int64(20));
+    assert_eq!(after_upd[0][1], Datum::String("step-2-longer-note".into()));
+    assert!(
+        after_upd[0][2] > ts_before,
+        "ON UPDATE CURRENT_TIMESTAMP must advance on real update: {:?} vs {:?}",
+        after_upd[0][2],
+        ts_before
+    );
+
+    // Modifying a UNIQUE-indexed column MUST safely fall back and catch duplicates!
+    let dup_upd = run_s(
+        "UPDATE orders SET sku = ? WHERE id = ?",
+        &[Datum::String("SKU-2".into()), Datum::Int64(1)],
+    )
+    .await;
+    assert!(matches!(dup_upd, Err(DbError::DuplicateKey(_))));
+    // Non-colliding UNIQUE column update succeeds and updates the unique index cleanly
+    run_s(
+        "UPDATE orders SET sku = ? WHERE id = ?",
+        &[Datum::String("SKU-1-NEW".into()), Datum::Int64(1)],
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        run_s("SELECT id FROM orders WHERE sku = 'SKU-1-NEW'", &[]).await.unwrap().rows,
+        vec![vec![Datum::Int64(1)]]
+    );
+    assert!(
+        run_s("SELECT id FROM orders WHERE sku = 'SKU-1'", &[])
+            .await
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+
+    // 4. DELETE ... WHERE pk = ? on table with AUTO_INCREMENT, ON UPDATE, and UNIQUE indexes
+    let del = run_s("DELETE FROM orders WHERE id = ?", &[Datum::Int64(3)])
+        .await
+        .unwrap();
+    assert_eq!(del.rows_affected, 1);
+    assert!(
+        run_s("SELECT id FROM orders WHERE sku = 'SKU-3'", &[])
+            .await
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+    assert!(
+        run_s("SELECT id FROM orders WHERE ext_ref = 'EXT-3'", &[])
+            .await
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+    // Re-inserting deleted UNIQUE values must now succeed!
+    run_s(
+        "INSERT INTO orders (sku, ext_ref, qty) VALUES (?, ?, ?)",
+        &[Datum::String("SKU-3".into()), Datum::String("EXT-3".into()), Datum::Int64(33)],
+    )
+    .await
+    .unwrap();
+
+    // 5. Interactive transaction savepoint rollback when FastWrite INSERT hits DuplicateKey
+    let (tok, _) = sql
+        .txn_manager()
+        .begin(&t, IsolationLevel::RepeatableRead, false)
+        .unwrap();
+    let tx_id = tok.tx_id;
+    let run_tx = |s: &str, params: &[Datum]| {
+        let (sql, t, s, params) = (sql.clone(), t.clone(), s.to_owned(), params.to_vec());
+        async move {
+            let mut opts = default_opts();
+            opts.session_id = Some(sid);
+            opts.tx_id = Some(tx_id);
+            sql.execute(&t, opts, &s, &params).await
+        }
+    };
+    run_tx(
+        "INSERT INTO orders (sku, ext_ref, qty) VALUES (?, ?, ?)",
+        &[Datum::String("SKU-TX-OK".into()), Datum::String("EXT-TX-OK".into()), Datum::Int64(7)],
+    )
+    .await
+    .unwrap();
+    // Second insert fails on uk_ext (after passing pk + uk_sku!): savepoint must roll back uk_sku write!
+    let err_tx = run_tx(
+        "INSERT INTO orders (sku, ext_ref, qty) VALUES (?, ?, ?)",
+        &[Datum::String("SKU-TX-SHOULD-ROLLBACK".into()), Datum::String("EXT-TX-OK".into()), Datum::Int64(8)],
+    )
+    .await;
+    assert!(matches!(err_tx, Err(DbError::DuplicateKey(_))));
+    // Multi-row FastBatchInsert inside interactive tx failing on row 2 UNIQUE collision MUST roll back row 1!
+    let err_batch_tx = run_tx(
+        "INSERT INTO orders (sku, ext_ref, qty) VALUES ('SKU-BATCH-ROLLBACK', 'EXT-BATCH-ROLLBACK', 9), ('SKU-BATCH-DUP', 'EXT-TX-OK', 10)",
+        &[],
+    )
+    .await;
+    assert!(matches!(err_batch_tx, Err(DbError::DuplicateKey(_))));
+    sql.txn_manager()
+        .commit(t.tenant_id, tx_id, Durability::Sync, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        run_s("SELECT qty FROM orders WHERE sku = 'SKU-TX-OK'", &[]).await.unwrap().rows,
+        vec![vec![Datum::Int64(7)]]
+    );
+    assert!(
+        run_s("SELECT qty FROM orders WHERE sku = 'SKU-TX-SHOULD-ROLLBACK'", &[])
+            .await
+            .unwrap()
+            .rows
+            .is_empty(),
+        "failed FastWrite INSERT inside interactive tx must not leak partial unique index entry"
+    );
+    assert!(
+        run_s("SELECT qty FROM orders WHERE sku = 'SKU-BATCH-ROLLBACK'", &[])
+            .await
+            .unwrap()
+            .rows
+            .is_empty(),
+        "failed FastBatchInsert inside interactive tx must roll back earlier rows in the batch"
+    );
+
+    // 6. Indexed `updated_at` column: ON UPDATE CURRENT_TIMESTAMP must still maintain secondary index!
+    run_s(
+        "CREATE TABLE idx_ts_tbl ( \
+            id INT PRIMARY KEY AUTO_INCREMENT, \
+            v INT NOT NULL, \
+            updated_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3), \
+            KEY idx_upd (updated_at) \
+        )",
+        &[],
+    )
+    .await
+    .unwrap();
+    run_s(
+        "INSERT INTO idx_ts_tbl (id, v, updated_at) VALUES (?, ?, ?)",
+        &[Datum::Int64(1), Datum::Int64(10), Datum::String("2024-01-01 00:00:00.000".into())],
+    )
+    .await
+    .unwrap();
+    run_s("UPDATE idx_ts_tbl SET v = ? WHERE id = ?", &[Datum::Int64(20), Datum::Int64(1)])
+        .await
+        .unwrap();
+    let new_ts = run_s("SELECT updated_at FROM idx_ts_tbl WHERE id = 1", &[])
+        .await
+        .unwrap()
+        .rows[0][0]
+        .clone();
+    assert!(new_ts.to_string_lossy().unwrap().as_str() > "2024-01-01 00:00:00.000");
+    // Querying via secondary index `idx_upd` must find the row at its new timestamp and NOT the old one!
+    assert_eq!(
+        run_s("SELECT id FROM idx_ts_tbl WHERE updated_at = ?", &[new_ts]).await.unwrap().rows,
+        vec![vec![Datum::Int64(1)]]
+    );
+    assert!(
+        run_s(
+            "SELECT id FROM idx_ts_tbl WHERE updated_at = ?",
+            &[Datum::String("2024-01-01 00:00:00.000".into())],
+        )
+        .await
+        .unwrap()
+        .rows
+        .is_empty()
+    );
+
+    sql.close_session(&t, sid).unwrap();
 }

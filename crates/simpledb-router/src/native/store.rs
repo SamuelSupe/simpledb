@@ -347,60 +347,16 @@ impl Store {
         }
         groups.keys().find_map(|&g| self.bucket_for_group(g))
     }
-    #[inline]
-    fn is_local_btree_index(
-        schema: &simpledb_catalog::TableSchema,
-        idx: &simpledb_catalog::IndexDef,
-    ) -> bool {
-        schema.partition.is_some()
-            && !idx.is_global
-            && !idx.is_unique
-            && matches!(idx.kind, simpledb_catalog::IndexKind::BTree)
-    }
     fn route(&self, cat: &Catalog, k: &[u8]) -> DbResult<u64> {
         if codec::is_idem_key(k) {
             return Ok(self.receipt_group(k));
         }
         if let Some((tenant, table, _)) = codec::extract_data_table_and_write_ts(k) {
-            if let Some(t) = cat.by_id.get(&(tenant, table)) {
-                let pk_bytes = if k[14] == codec::DATA_TAG_ROW {
-                    Some(&k[15..])
-                } else if k[14] == codec::DATA_TAG_BLOB && k.len() >= 17 {
-                    // `encode_blob_key` layout: `[14-byte header | DATA_TAG_BLOB | pk_bytes | col_id(u16)]`.
-                    // Co-locate out-of-line JSON blobs on the exact same shard as their owning row.
-                    Some(&k[15..k.len() - 2])
-                } else if k[14] == codec::DATA_TAG_INDEX && k.len() >= 19 {
-                    // Co-locate non-unique LOCAL BTree secondary index entries on the exact same
-                    // partition shard as their owning row (eliminating 2PC & single-shard bottlenecks).
-                    let idx_id = u32::from_be_bytes(k[15..19].try_into().unwrap());
-                    if let Some(idx) = t
-                        .schema
-                        .indexes
-                        .iter()
-                        .find(|i| i.index_id == idx_id && Self::is_local_btree_index(&t.schema, i))
-                    {
-                        let pk = codec::extract_pk_from_btree_index_key(
-                            k,
-                            idx.columns.len(),
-                            &idx.col_desc,
-                        )?;
-                        (!pk.is_empty()).then_some(pk)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-                if let Some(pk) = pk_bytes {
-                    let pid = simpledb_sql::dist_plan::partition_for_pk(&t.schema, pk)?;
-                    let p = t
-                        .schema
-                        .partition
-                        .as_ref()
-                        .and_then(|s| s.placement_for(pid))
-                        .ok_or_else(stale)?;
-                    return group_id(&self.tx.cluster.spec, &p.cell_id);
-                }
+            if let Some(t) = cat.by_id.get(&(tenant, table))
+                && let Some(gid) =
+                    route_partitioned_data_key(&self.tx.cluster.spec, &t.schema, k)?
+            {
+                return Ok(gid);
             }
             return Ok(2 + u64::from(table) % self.cells.len() as u64);
         }
@@ -595,15 +551,53 @@ impl Store {
             return Err(stale());
         }
         let mut entries = vec![];
-        let mut rows = Changes::new();
+        let mut data_ops = vec![];
         for op in ops {
             if metadata(op.key()) || sequence(op.key()) || codec::is_idem_key(op.key()) {
                 entries.push(op);
             } else {
-                rows.entry(self.route(&ctx.cat, op.key())?)
-                    .or_default()
-                    .push(op);
+                data_ops.push(op);
             }
+        }
+        // Overlay staged table schemas from `entries` (preserving existing `PartitionSpec`) so
+        // `CREATE [UNIQUE | INVERTED] INDEX` backfills and `ALTER TABLE` rewrites route newly
+        // added co-located local index entries to their owning partition shards instead of
+        // `default_group` (while `Delete` ops continue routing via the pre-DDL schema in `ctx.cat`).
+        let mut staged_schemas: std::collections::HashMap<(u64, u32), simpledb_catalog::TableSchema> =
+            std::collections::HashMap::new();
+        if !data_ops.is_empty() {
+            for op in &entries {
+                if let WriteOp::Put { key, value } = op
+                    && key.len() >= 14
+                    && key[0] == codec::NS_TENANT
+                    && key[9] == codec::TENANT_NS_CATALOG
+                    && &key[10..14] == b"tbl/"
+                    && let Some(tid) = codec::extract_tenant_id(key)
+                    && let Ok(mut ts) =
+                        serde_json::from_slice::<simpledb_catalog::TableSchema>(value)
+                    && let Some(existing) = ctx.cat.by_id.get(&(tid, ts.table_id))
+                {
+                    if ts.partition.is_none() {
+                        ts.partition = existing.schema.partition.clone();
+                    }
+                    staged_schemas.insert((tid, ts.table_id), ts);
+                }
+            }
+        }
+        let mut rows = Changes::new();
+        for op in data_ops {
+            let gid = if matches!(op, WriteOp::Put { .. })
+                && let Some((tid, tbl, _)) = codec::extract_data_table_and_write_ts(op.key())
+                && let Some(staged) = staged_schemas.get(&(tid, tbl))
+            {
+                match route_partitioned_data_key(&self.tx.cluster.spec, staged, op.key())? {
+                    Some(g) => g,
+                    None => 2 + u64::from(tbl) % self.cells.len() as u64,
+                }
+            } else {
+                self.route(&ctx.cat, op.key())?
+            };
+            rows.entry(gid).or_default().push(op);
         }
         // A newly elected D leader conservatively restores its durable read
         // reservation. Advance past what it actually observed, never past the
@@ -1122,56 +1116,20 @@ impl Store {
                         {
                             let idx_id = u32::from_be_bytes(s[15..19].try_into().unwrap());
                             if let Some(idx) = t.schema.indexes.iter().find(|i| {
-                                i.index_id == idx_id && Self::is_local_btree_index(&t.schema, i)
+                                i.index_id == idx_id
+                                    && is_colocated_local_btree_index(&t.schema, i)
                             }) {
-                                // Exact equality lookup on a Range-partitioned table (partitioned on
-                                // ascending pk_cols[0]) has identical encoded index prefix `s` across
-                                // all partitions, so keys are strictly disjoint and monotonically
-                                // ordered by partition (`ordered()` stops after hitting the first shard!).
-                                if codec::is_exact_btree_index_eq_prefix(
-                                    s,
-                                    e,
-                                    idx.columns.len(),
-                                    &idx.col_desc,
-                                ) && let simpledb_catalog::PartitionStrategy::Range { column, .. } =
-                                    &part.strategy
+                                if let Some((ordered_groups, disjoint)) =
+                                    prune_local_btree_index_range(
+                                        &self.tx.cluster.spec,
+                                        &t.schema,
+                                        part,
+                                        idx,
+                                        s,
+                                        e,
+                                    )?
                                 {
-                                    let pk_cols = t.schema.pk_col_indices();
-                                    if !pk_cols.is_empty()
-                                        && t.schema.column_index(column) == Some(pk_cols[0])
-                                        && !t.schema.columns[pk_cols[0]]
-                                            .collation
-                                            .normalizes_keys()
-                                        && !matches!(
-                                            t.schema.columns[pk_cols[0]].data_type,
-                                            simpledb_common::DataType::Enum(_)
-                                        )
-                                    {
-                                        let pids = part.prune_range(
-                                            std::ops::Bound::Unbounded,
-                                            std::ops::Bound::Unbounded,
-                                        );
-                                        let mut ordered_groups: Vec<u64> =
-                                            Vec::with_capacity(pids.len());
-                                        let mut all_distinct = true;
-                                        let mut missing_pl = false;
-                                        for pid in pids {
-                                            let Some(pl) = part.placement_for(pid) else {
-                                                missing_pl = true;
-                                                break;
-                                            };
-                                            let gid =
-                                                group_id(&self.tx.cluster.spec, &pl.cell_id)?;
-                                            if ordered_groups.contains(&gid) {
-                                                all_distinct = false;
-                                            } else {
-                                                ordered_groups.push(gid);
-                                            }
-                                        }
-                                        if !missing_pl {
-                                            return Ok((Some(ordered_groups), all_distinct));
-                                        }
-                                    }
+                                    return Ok((Some(ordered_groups), disjoint));
                                 }
                                 return self.part_groups(part, None);
                             }
@@ -1180,7 +1138,41 @@ impl Store {
                         if t.schema
                             .indexes
                             .iter()
-                            .any(|i| Self::is_local_btree_index(&t.schema, i))
+                            .any(|i| is_colocated_local_btree_index(&t.schema, i))
+                        {
+                            return self.part_groups(part, Some(default_group));
+                        }
+                    }
+                    return Ok((Some(vec![default_group]), true));
+                }
+                if single_tag && s[14] == codec::DATA_TAG_INVERTED {
+                    if let Some(part) = &t.schema.partition {
+                        if s.len() >= 19
+                            && codec::prefix_end(&s[..19]).is_some_and(|pe| e <= pe.as_ref())
+                        {
+                            let idx_id = u32::from_be_bytes(s[15..19].try_into().unwrap());
+                            if t.schema.indexes.iter().any(|i| {
+                                i.index_id == idx_id && is_local_inverted_index(&t.schema, i)
+                            }) {
+                                if let Some((ordered_groups, disjoint)) =
+                                    prune_local_inverted_index_range(
+                                        &self.tx.cluster.spec,
+                                        &t.schema,
+                                        part,
+                                        s,
+                                        e,
+                                    )?
+                                {
+                                    return Ok((Some(ordered_groups), disjoint));
+                                }
+                                return self.part_groups(part, None);
+                            }
+                            return Ok((Some(vec![default_group]), true));
+                        }
+                        if t.schema
+                            .indexes
+                            .iter()
+                            .any(|i| is_local_inverted_index(&t.schema, i))
                         {
                             return self.part_groups(part, Some(default_group));
                         }
@@ -2637,6 +2629,272 @@ fn map_pids_to_groups(
     Ok(Some((ordered_groups, disjoint)))
 }
 
+/// Return the column slot positions within `idx.columns` corresponding to `part.partition_columns()`
+/// iff `idx` is a local BTree index containing EVERY partition column WITHOUT prefix truncation.
+#[inline]
+pub(super) fn local_btree_part_slots(
+    part: &simpledb_catalog::PartitionSpec,
+    idx: &simpledb_catalog::IndexDef,
+) -> Option<Vec<usize>> {
+    if idx.is_global || !matches!(idx.kind, simpledb_catalog::IndexKind::BTree) {
+        return None;
+    }
+    let pcols = part.partition_columns();
+    if pcols.is_empty() {
+        return None;
+    }
+    let mut slots = Vec::with_capacity(pcols.len());
+    for pc in pcols {
+        let slot = idx.columns.iter().position(|c| c.eq_ignore_ascii_case(pc))?;
+        if idx.col_prefix_len(slot).is_some() {
+            return None;
+        }
+        slots.push(slot);
+    }
+    Some(slots)
+}
+
+#[inline]
+pub(super) fn is_local_non_unique_btree_index(
+    schema: &simpledb_catalog::TableSchema,
+    idx: &simpledb_catalog::IndexDef,
+) -> bool {
+    schema.partition.is_some()
+        && !idx.is_global
+        && !idx.is_unique
+        && matches!(idx.kind, simpledb_catalog::IndexKind::BTree)
+}
+
+#[inline]
+pub(super) fn is_local_unique_btree_index(
+    schema: &simpledb_catalog::TableSchema,
+    idx: &simpledb_catalog::IndexDef,
+) -> bool {
+    idx.is_unique
+        && schema
+            .partition
+            .as_ref()
+            .is_some_and(|part| local_btree_part_slots(part, idx).is_some())
+}
+
+#[inline]
+pub(super) fn is_colocated_local_btree_index(
+    schema: &simpledb_catalog::TableSchema,
+    idx: &simpledb_catalog::IndexDef,
+) -> bool {
+    is_local_non_unique_btree_index(schema, idx) || is_local_unique_btree_index(schema, idx)
+}
+
+#[inline]
+pub(super) fn is_local_inverted_index(
+    schema: &simpledb_catalog::TableSchema,
+    idx: &simpledb_catalog::IndexDef,
+) -> bool {
+    schema.partition.is_some()
+        && !idx.is_global
+        && matches!(idx.kind, simpledb_catalog::IndexKind::Inverted(_))
+}
+
+#[inline]
+fn decoded_index_datum_matches_col(
+    col: &simpledb_catalog::ColumnDef,
+    d: &simpledb_common::Datum,
+) -> bool {
+    match (&col.data_type, d) {
+        (_, simpledb_common::Datum::Null) => col.nullable,
+        (
+            simpledb_common::DataType::Varchar(_) | simpledb_common::DataType::Text,
+            simpledb_common::Datum::String(_) | simpledb_common::Datum::Bytes(_),
+        ) if col.collation.normalizes_keys() => true,
+        (simpledb_common::DataType::Enum(_), simpledb_common::Datum::Enum(_, _)) => true,
+        (dt, val) => datum_matches_data_type(dt, val),
+    }
+}
+
+/// Route a physical tenant data key belonging to partitioned table `schema` to its owning
+/// partition shard group ID, co-locating base rows, out-of-line blobs, local non-unique BTree
+/// indexes, local UNIQUE BTree indexes (without prefix truncation on partition columns), and
+/// local JSON Inverted indexes on the exact same shard as their owning base row.
+pub(super) fn route_partitioned_data_key(
+    spec: &ClusterSpec,
+    schema: &simpledb_catalog::TableSchema,
+    k: &[u8],
+) -> DbResult<Option<u64>> {
+    let Some(part) = schema.partition.as_ref() else {
+        return Ok(None);
+    };
+    let pid = if k[14] == codec::DATA_TAG_ROW {
+        Some(simpledb_sql::dist_plan::partition_for_pk(schema, &k[15..])?)
+    } else if k[14] == codec::DATA_TAG_BLOB && k.len() >= 17 {
+        // `encode_blob_key` layout: `[14-byte header | DATA_TAG_BLOB | pk_bytes | col_id(u16)]`.
+        Some(simpledb_sql::dist_plan::partition_for_pk(
+            schema,
+            &k[15..k.len() - 2],
+        )?)
+    } else if k[14] == codec::DATA_TAG_INDEX && k.len() >= 19 {
+        let idx_id = u32::from_be_bytes(k[15..19].try_into().unwrap());
+        if let Some(idx) = schema.indexes.iter().find(|i| i.index_id == idx_id) {
+            if is_local_non_unique_btree_index(schema, idx) {
+                let pk =
+                    codec::extract_pk_from_btree_index_key(k, idx.columns.len(), &idx.col_desc)?;
+                if pk.is_empty() {
+                    None
+                } else {
+                    Some(simpledb_sql::dist_plan::partition_for_pk(schema, pk)?)
+                }
+            } else if idx.is_unique
+                && let Some(part_slots) = local_btree_part_slots(part, idx)
+            {
+                let (part_vals, trailing) = codec::extract_btree_index_key_cols(
+                    k,
+                    idx.columns.len(),
+                    &idx.col_desc,
+                    &part_slots,
+                )?;
+                let pid = if trailing.is_empty() {
+                    part.route_values(&part_vals)?
+                } else {
+                    simpledb_sql::dist_plan::partition_for_pk(schema, trailing)?
+                };
+                Some(pid)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else if k[14] == codec::DATA_TAG_INVERTED && k.len() >= 24 {
+        let idx_id = u32::from_be_bytes(k[15..19].try_into().unwrap());
+        if schema
+            .indexes
+            .iter()
+            .any(|i| i.index_id == idx_id && is_local_inverted_index(schema, i))
+        {
+            let pk = codec::extract_pk_from_inverted_index_key(k)?;
+            if pk.is_empty() {
+                None
+            } else {
+                Some(simpledb_sql::dist_plan::partition_for_pk(schema, pk)?)
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let Some(pid) = pid else {
+        return Ok(None);
+    };
+    let pl = part.placement_for(pid).ok_or_else(stale)?;
+    Ok(Some(group_id(spec, &pl.cell_id)?))
+}
+
+fn range_pk0_ordered_groups(
+    spec: &ClusterSpec,
+    schema: &simpledb_catalog::TableSchema,
+    part: &simpledb_catalog::PartitionSpec,
+) -> DbResult<Option<(Vec<u64>, bool)>> {
+    let simpledb_catalog::PartitionStrategy::Range { column, .. } = &part.strategy else {
+        return Ok(None);
+    };
+    let pk_cols = schema.pk_col_indices();
+    if pk_cols.is_empty()
+        || schema.column_index(column) != Some(pk_cols[0])
+        || schema.columns[pk_cols[0]].collation.normalizes_keys()
+        || matches!(
+            schema.columns[pk_cols[0]].data_type,
+            simpledb_common::DataType::Enum(_)
+        )
+    {
+        return Ok(None);
+    }
+    let pids = part.prune_range(std::ops::Bound::Unbounded, std::ops::Bound::Unbounded);
+    map_pids_to_groups(spec, part, pids, true)
+}
+
+/// Prune a physical range scan `[s, e)` on a co-located local BTree index (UNIQUE or non-unique).
+///
+/// 1. If `[s, e)` pins every partition column to an exact single value (common prefix covering
+///    all partition column slots with `e <= prefix_end(&s[..cut])`), prunes directly to the single
+///    target partition shard (`disjoint = true`).
+/// 2. If the index's leading ASC un-prefixed column(s) match a `Range` / `RangeExpr` /
+///    `RangeColumns` / single-column `List` partition key, prunes to overlapping partition shards.
+/// 3. For non-unique exact full-column equality prefix scans on `Range`-partitioned `pk_cols[0]`,
+///    preserves strictly disjoint ascending shard order via trailing `pk_bytes`.
+pub(super) fn prune_local_btree_index_range(
+    spec: &ClusterSpec,
+    schema: &simpledb_catalog::TableSchema,
+    part: &simpledb_catalog::PartitionSpec,
+    idx: &simpledb_catalog::IndexDef,
+    s: &[u8],
+    e: &[u8],
+) -> DbResult<Option<(Vec<u64>, bool)>> {
+    if let Some(part_slots) = local_btree_part_slots(part, idx) {
+        let need_cols = part_slots.iter().copied().max().unwrap() + 1;
+        if let Ok((part_vals, rem)) =
+            codec::extract_btree_index_prefix_cols(s, need_cols, &idx.col_desc, &part_slots)
+        {
+            let cut = s.len() - rem.len();
+            if codec::prefix_end(&s[..cut]).is_some_and(|pe| e <= pe.as_ref()) {
+                let pcols = part.partition_columns();
+                let types_ok = pcols.iter().zip(&part_vals).all(|(pc, val)| {
+                    schema
+                        .column_index(pc)
+                        .is_some_and(|ci| decoded_index_datum_matches_col(&schema.columns[ci], val))
+                });
+                if types_ok
+                    && let Ok(pid) = part.route_values(&part_vals)
+                    && let Some(pl) = part
+                        .placement_for(pid)
+                        .filter(|p| p.state != simpledb_catalog::PartitionState::Retired)
+                {
+                    let gid = group_id(spec, &pl.cell_id)?;
+                    return Ok(Some((vec![gid], true)));
+                }
+            }
+        }
+    }
+    let mut asc_prefix_cols = Vec::with_capacity(idx.columns.len());
+    for (slot, name) in idx.columns.iter().enumerate() {
+        if idx.is_col_desc(slot) || idx.col_prefix_len(slot).is_some() {
+            break;
+        }
+        let Some(ci) = schema.column_index(name) else {
+            break;
+        };
+        asc_prefix_cols.push(ci);
+    }
+    if !asc_prefix_cols.is_empty()
+        && let Some(res) =
+            prune_key_range_for_leading_cols(spec, schema, part, &asc_prefix_cols, 19, s, e)?
+    {
+        return Ok(Some(res));
+    }
+    if !idx.is_unique
+        && codec::is_exact_btree_index_eq_prefix(s, e, idx.columns.len(), &idx.col_desc)
+    {
+        return range_pk0_ordered_groups(spec, schema, part);
+    }
+    Ok(None)
+}
+
+/// Prune/order a physical range scan `[s, e)` on a co-located local JSON Inverted index.
+/// For exact value equality scans on `Range`-partitioned `pk_cols[0]`, trailing `pk_bytes`
+/// yield strictly disjoint ascending key order across partition shards; all other scans fan
+/// out across all active partition shards and k-way merge cleanly.
+pub(super) fn prune_local_inverted_index_range(
+    spec: &ClusterSpec,
+    schema: &simpledb_catalog::TableSchema,
+    part: &simpledb_catalog::PartitionSpec,
+    s: &[u8],
+    e: &[u8],
+) -> DbResult<Option<(Vec<u64>, bool)>> {
+    if codec::is_exact_inverted_val_eq_prefix(s, e) {
+        return range_pk0_ordered_groups(spec, schema, part);
+    }
+    Ok(None)
+}
+
 /// Prune a physical row-key range `[s, e)` against `part` for `Range`, `RangeExpr`,
 /// `RangeColumns`, and single-column `List` strategies across all Wave 1 + standard column types.
 pub(super) fn prune_row_range_for_schema(
@@ -2646,15 +2904,27 @@ pub(super) fn prune_row_range_for_schema(
     s: &[u8],
     e: &[u8],
 ) -> DbResult<Option<(Vec<u64>, bool)>> {
-    use simpledb_catalog::PartitionStrategy;
     let pk_cols = schema.pk_col_indices();
-    if pk_cols.is_empty() {
+    prune_key_range_for_leading_cols(spec, schema, part, &pk_cols, 15, s, e)
+}
+
+fn prune_key_range_for_leading_cols(
+    spec: &ClusterSpec,
+    schema: &simpledb_catalog::TableSchema,
+    part: &simpledb_catalog::PartitionSpec,
+    key_cols: &[usize],
+    header_len: usize,
+    s: &[u8],
+    e: &[u8],
+) -> DbResult<Option<(Vec<u64>, bool)>> {
+    use simpledb_catalog::PartitionStrategy;
+    if key_cols.is_empty() || s.len() < header_len {
         return Ok(None);
     }
-    let pk0 = pk_cols[0];
-    let pk0_col = &schema.columns[pk0];
-    if pk0_col.collation.normalizes_keys()
-        || matches!(pk0_col.data_type, simpledb_common::DataType::Enum(_))
+    let k0 = key_cols[0];
+    let k0_col = &schema.columns[k0];
+    if k0_col.collation.normalizes_keys()
+        || matches!(k0_col.data_type, simpledb_common::DataType::Enum(_))
     {
         return Ok(None);
     }
@@ -2665,25 +2935,25 @@ pub(super) fn prune_row_range_for_schema(
             let Some(first) = columns.first() else {
                 return Ok(None);
             };
-            let pk_prefix_matches = columns.len() <= pk_cols.len()
-                && columns.iter().zip(&pk_cols).all(|(c, &pi)| {
-                    schema.column_index(c) == Some(pi)
-                        && !schema.columns[pi].collation.normalizes_keys()
+            let prefix_matches = columns.len() <= key_cols.len()
+                && columns.iter().zip(key_cols).all(|(c, &ki)| {
+                    schema.column_index(c) == Some(ki)
+                        && !schema.columns[ki].collation.normalizes_keys()
                         && !matches!(
-                            schema.columns[pi].data_type,
+                            schema.columns[ki].data_type,
                             simpledb_common::DataType::Enum(_)
                         )
                 });
-            if pk_prefix_matches && columns.len() > 1 {
+            if prefix_matches && columns.len() > 1 {
                 let col_dts: Vec<&simpledb_common::DataType> = columns
                     .iter()
                     .filter_map(|c| schema.column_index(c).map(|i| &schema.columns[i].data_type))
                     .collect();
-                let lo_tup = (s.len() > 15)
-                    .then(|| decode_tuple_prefix(&s[15..], &col_dts).map(|(v, _)| v))
+                let lo_tup = (s.len() > header_len)
+                    .then(|| decode_tuple_prefix(&s[header_len..], &col_dts).map(|(v, _)| v))
                     .flatten();
-                let hi_tup = (e.len() > 15 && e[..15] == s[..15])
-                    .then(|| decode_tuple_prefix(&e[15..], &col_dts))
+                let hi_tup = (e.len() > header_len && e[..header_len] == s[..header_len])
+                    .then(|| decode_tuple_prefix(&e[header_len..], &col_dts))
                     .flatten();
                 if lo_tup.is_some() || hi_tup.is_some() {
                     let lo_b = lo_tup
@@ -2698,34 +2968,34 @@ pub(super) fn prune_row_range_for_schema(
                     return map_pids_to_groups(spec, part, pids, true);
                 }
             }
-            (first.as_str(), pk_prefix_matches)
+            (first.as_str(), prefix_matches)
         }
         PartitionStrategy::List { columns, .. } if columns.len() == 1 => {
             (columns[0].as_str(), false)
         }
         _ => return Ok(None),
     };
-    if schema.column_index(leading_col) != Some(pk0) {
+    if schema.column_index(leading_col) != Some(k0) {
         return Ok(None);
     }
-    let col_dt = &pk0_col.data_type;
-    let lo_decoded = (s.len() > 15)
+    let col_dt = &k0_col.data_type;
+    let lo_decoded = (s.len() > header_len)
         .then(|| {
-            codec::decode_datum_memcomparable(&s[15..])
+            codec::decode_datum_memcomparable(&s[header_len..])
                 .ok()
                 .filter(|(d, _)| datum_matches_data_type(col_dt, d))
         })
         .flatten();
     let lo_val = lo_decoded.as_ref().map(|(d, _)| d.clone());
-    let (mut hi_val, mut hi_excl) = if e.len() > 15 && e[..15] == s[..15] {
-        match codec::decode_datum_memcomparable(&e[15..]) {
+    let (mut hi_val, mut hi_excl) = if e.len() > header_len && e[..header_len] == s[..header_len] {
+        match codec::decode_datum_memcomparable(&e[header_len..]) {
             Ok((d, rem)) if datum_matches_data_type(col_dt, &d) => (Some(d), rem.is_empty()),
             _ => (None, false),
         }
     } else {
         (None, false)
     };
-    // Exact single-key prefix scan `[encode_row_key([v]), prefix_end(encode_row_key([v])))`
+    // Exact single-key prefix scan `[encode_key([v]), prefix_end(encode_key([v])))`
     // where `prefix_end` mutates variable-length string/binary padding bytes: recover exact `hi = Included(v)`.
     if hi_val.is_none()
         && let Some((ref lv, rem)) = lo_decoded
@@ -3161,5 +3431,434 @@ mod tests {
             let expected_idem_bucket = usize::from(u16::from_be_bytes([h[0], h[1]])) % 4096;
             assert_eq!(custom_buckets[expected_idem_bucket], idem_group);
         }
+    }
+
+    #[test]
+    fn colocated_local_unique_btree_and_inverted_routing_and_pruning() {
+        use simpledb_catalog::{HashAlgo, IndexDef, IndexKind, IndexState, InvertedIndexOptions};
+        use simpledb_common::jsonb::CanonicalJsonVal;
+
+        let spec = test_spec();
+        let cells = vec!["c0".into(), "c1".into(), "c2".into()];
+
+        // 1. HASH-partitioned table with:
+        //    - idx 1: local UNIQUE (tenant_id, email)
+        //    - idx 2: local UNIQUE (email DESC, tenant_id DESC)
+        //    - idx 3: local UNIQUE (tenant_id, bio(4))  [prefix on NON-partition col -> still co-located!]
+        //    - idx 4: local JSON Inverted on `doc`
+        let part_hash =
+            PartitionSpec::new_hash(vec!["tenant_id".into()], HashAlgo::ConsistentFmix, 3, &cells)
+                .unwrap();
+        let mut schema = mk_schema(
+            vec![
+                ("tenant_id", DataType::BigInt),
+                ("id", DataType::BigInt),
+                ("email", DataType::Varchar(Some(64))),
+                ("bio", DataType::Varchar(Some(128))),
+                ("doc", DataType::Json),
+            ],
+            vec!["tenant_id", "id"],
+            part_hash.clone(),
+        );
+        schema.indexes = vec![
+            IndexDef {
+                index_id: 1,
+                name: "uq_tenant_email".into(),
+                columns: vec!["tenant_id".into(), "email".into()],
+                is_unique: true,
+                is_global: false,
+                kind: IndexKind::BTree,
+                state: IndexState::Ready,
+                col_desc: vec![],
+                prefix_lens: vec![],
+                visible: true,
+            },
+            IndexDef {
+                index_id: 2,
+                name: "uq_email_tenant_desc".into(),
+                columns: vec!["email".into(), "tenant_id".into()],
+                is_unique: true,
+                is_global: false,
+                kind: IndexKind::BTree,
+                state: IndexState::Ready,
+                col_desc: vec![true, true],
+                prefix_lens: vec![],
+                visible: true,
+            },
+            IndexDef {
+                index_id: 3,
+                name: "uq_tenant_bio_pfx".into(),
+                columns: vec!["tenant_id".into(), "bio".into()],
+                is_unique: true,
+                is_global: false,
+                kind: IndexKind::BTree,
+                state: IndexState::Ready,
+                col_desc: vec![],
+                prefix_lens: vec![None, Some(4)],
+                visible: true,
+            },
+            IndexDef {
+                index_id: 4,
+                name: "inv_doc".into(),
+                columns: vec!["doc".into()],
+                is_unique: false,
+                is_global: false,
+                kind: IndexKind::Inverted(InvertedIndexOptions::default()),
+                state: IndexState::Ready,
+                col_desc: vec![],
+                prefix_lens: vec![],
+                visible: true,
+            },
+        ];
+
+        for tenant_id in 1..=30i64 {
+            let pk = codec::encode_pk_suffix(&[Datum::Int64(tenant_id), Datum::Int64(tenant_id * 10)]);
+            let row_key = codec::encode_row_key_from_pk_bytes(1, 10, &pk);
+            let row_gid = route_partitioned_data_key(&spec, &schema, &row_key)
+                .unwrap()
+                .unwrap();
+
+            // Local UNIQUE (tenant_id, email) routes to EXACT same shard as base row
+            let uk1 = codec::encode_index_key_ordered(
+                1,
+                10,
+                1,
+                &[Datum::Int64(tenant_id), Datum::String(format!("u{tenant_id}@x.io"))],
+                &[],
+                None,
+            );
+            assert_eq!(
+                route_partitioned_data_key(&spec, &schema, &uk1).unwrap(),
+                Some(row_gid),
+                "local UNIQUE (tenant_id, email) must co-locate with owning row"
+            );
+
+            // Reversed + DESC local UNIQUE (email DESC, tenant_id DESC) routes to EXACT same shard
+            let uk2 = codec::encode_index_key_ordered(
+                1,
+                10,
+                2,
+                &[Datum::String(format!("u{tenant_id}@x.io")), Datum::Int64(tenant_id)],
+                &[true, true],
+                None,
+            );
+            assert_eq!(
+                route_partitioned_data_key(&spec, &schema, &uk2).unwrap(),
+                Some(row_gid),
+                "DESC reversed local UNIQUE must co-locate with owning row"
+            );
+
+            // Prefix on NON-partition col still co-locates!
+            let uk3 = codec::encode_index_key_ordered(
+                1,
+                10,
+                3,
+                &[Datum::Int64(tenant_id), Datum::String("abcd".into())],
+                &[],
+                None,
+            );
+            assert_eq!(
+                route_partitioned_data_key(&spec, &schema, &uk3).unwrap(),
+                Some(row_gid),
+                "UNIQUE with prefix on non-partition column must co-locate"
+            );
+
+            // Local JSON Inverted index keys across all CanonicalJsonVal variants route to EXACT same shard
+            for jv in [
+                CanonicalJsonVal::Null,
+                CanonicalJsonVal::Bool(true),
+                CanonicalJsonVal::from_i64(tenant_id * 7),
+                CanonicalJsonVal::number(3.5),
+                CanonicalJsonVal::String(format!("city-{tenant_id}")),
+                CanonicalJsonVal::Container,
+            ] {
+                let inv_k = codec::encode_inverted_index_key(1, 10, 4, 1, &jv, &pk);
+                assert_eq!(
+                    route_partitioned_data_key(&spec, &schema, &inv_k).unwrap(),
+                    Some(row_gid),
+                    "local Inverted index key {jv:?} must co-locate with owning row"
+                );
+            }
+
+            // Scan pruning: exact UNIQUE point lookup prunes to single target shard
+            let e1 = codec::prefix_end(&uk1).unwrap();
+            let (g1, d1) = prune_local_btree_index_range(
+                &spec,
+                &schema,
+                &part_hash,
+                &schema.indexes[0],
+                &uk1,
+                &e1,
+            )
+            .unwrap()
+            .expect("exact UNIQUE point lookup must prune to single shard");
+            assert_eq!(g1, vec![row_gid]);
+            assert!(d1);
+
+            // Scan pruning: reversed DESC exact UNIQUE point lookup prunes to single target shard
+            let e2 = codec::prefix_end(&uk2).unwrap();
+            let (g2, d2) = prune_local_btree_index_range(
+                &spec,
+                &schema,
+                &part_hash,
+                &schema.indexes[1],
+                &uk2,
+                &e2,
+            )
+            .unwrap()
+            .expect("reversed DESC exact UNIQUE lookup must prune to single shard");
+            assert_eq!(g2, vec![row_gid]);
+            assert!(d2);
+
+            // Scan pruning: range scan pinning tenant_id (`WHERE tenant_id = X AND email >= 'a' AND email < 'm'`)
+            let s_rng = codec::encode_index_key_ordered(
+                1,
+                10,
+                1,
+                &[Datum::Int64(tenant_id), Datum::String("a".into())],
+                &[],
+                None,
+            );
+            let e_rng = codec::encode_index_key_ordered(
+                1,
+                10,
+                1,
+                &[Datum::Int64(tenant_id), Datum::String("m".into())],
+                &[],
+                None,
+            );
+            let (gr, dr) = prune_local_btree_index_range(
+                &spec,
+                &schema,
+                &part_hash,
+                &schema.indexes[0],
+                &s_rng,
+                &e_rng,
+            )
+            .unwrap()
+            .expect("partition-pinned UNIQUE range scan must prune to single shard");
+            assert_eq!(gr, vec![row_gid]);
+            assert!(dr);
+        }
+
+        // Unpinned prefix scan (`WHERE email = 'u1@x.io'` on `UNIQUE (email DESC, tenant_id DESC)`)
+        // MUST return None so Store fans out across all active partition shards!
+        let s_unpinned = codec::encode_index_key_ordered(
+            1,
+            10,
+            2,
+            &[Datum::String("u1@x.io".into())],
+            &[true],
+            None,
+        );
+        let e_unpinned = codec::prefix_end(&s_unpinned).unwrap();
+        assert!(
+            prune_local_btree_index_range(
+                &spec,
+                &schema,
+                &part_hash,
+                &schema.indexes[1],
+                &s_unpinned,
+                &e_unpinned,
+            )
+            .unwrap()
+            .is_none(),
+            "unpinned UNIQUE scan must fan out across all active shards"
+        );
+
+        // 2. Prefix-truncated partition column on a local UNIQUE index MUST safely fall back (no misrouting!)
+        let part_list = PartitionSpec::new_list(
+            vec!["region".into()],
+            true,
+            vec![
+                ("p_us".into(), vec![vec![Datum::String("us-east".into())]], false),
+                ("p_eu".into(), vec![vec![Datum::String("eu-west".into())]], false),
+            ],
+            &cells,
+        )
+        .unwrap();
+        let mut pfx_schema = mk_schema(
+            vec![
+                ("region", DataType::Varchar(Some(16))),
+                ("id", DataType::BigInt),
+                ("code", DataType::Varchar(Some(32))),
+            ],
+            vec!["region", "id"],
+            part_list.clone(),
+        );
+        pfx_schema.indexes.push(IndexDef {
+            index_id: 1,
+            name: "uq_region_pfx".into(),
+            columns: vec!["region".into(), "code".into()],
+            is_unique: true,
+            is_global: false,
+            kind: IndexKind::BTree,
+            state: IndexState::Ready,
+            col_desc: vec![],
+            prefix_lens: vec![Some(2), None], // truncates partition col `region`!
+            visible: true,
+        });
+        assert!(
+            !is_colocated_local_btree_index(&pfx_schema, &pfx_schema.indexes[0]),
+            "UNIQUE index truncating a partition column must fall back safely"
+        );
+        let truncated_uk = codec::encode_index_key_ordered(
+            1,
+            10,
+            1,
+            &[Datum::String("us".into()), Datum::String("abc".into())],
+            &[],
+            None,
+        );
+        assert_eq!(
+            route_partitioned_data_key(&spec, &pfx_schema, &truncated_uk).unwrap(),
+            None
+        );
+
+        // 3. UCA CI collation on VARCHAR partition column: UNIQUE index matches row routing 100%!
+        let part_ci =
+            PartitionSpec::new_hash(vec!["tenant_code".into()], HashAlgo::ConsistentFmix, 3, &cells)
+                .unwrap();
+        let mut ci_schema = mk_schema(
+            vec![
+                ("tenant_code", DataType::Varchar(Some(32))),
+                ("id", DataType::BigInt),
+                ("email", DataType::Varchar(Some(64))),
+            ],
+            vec!["tenant_code", "id"],
+            part_ci.clone(),
+        );
+        ci_schema.columns[0].collation = Collation::Utf8mb4GeneralCi;
+        ci_schema.indexes.push(IndexDef {
+            index_id: 1,
+            name: "uq_ci_tenant_email".into(),
+            columns: vec!["tenant_code".into(), "email".into()],
+            is_unique: true,
+            is_global: false,
+            kind: IndexKind::BTree,
+            state: IndexState::Ready,
+            col_desc: vec![],
+            prefix_lens: vec![],
+            visible: true,
+        });
+        for raw_tc in ["Acme", "ACME", "Tokyo", "osaka", "Berlin"] {
+            let norm_tc = simpledb_common::collation::normalize_str_datum(
+                raw_tc,
+                Collation::Utf8mb4GeneralCi,
+            );
+            let row_k = codec::encode_row_key(1, 10, &[norm_tc.clone(), Datum::Int64(1)]);
+            let row_gid = route_partitioned_data_key(&spec, &ci_schema, &row_k)
+                .unwrap()
+                .unwrap();
+            let uk = codec::encode_index_key_ordered(
+                1,
+                10,
+                1,
+                &[norm_tc, Datum::String("a@b.io".into())],
+                &[],
+                None,
+            );
+            assert_eq!(
+                route_partitioned_data_key(&spec, &ci_schema, &uk).unwrap(),
+                Some(row_gid),
+                "CI-collated partition col UNIQUE key must match row shard"
+            );
+            let ue = codec::prefix_end(&uk).unwrap();
+            let (pruned, disj) = prune_local_btree_index_range(
+                &spec,
+                &ci_schema,
+                &part_ci,
+                &ci_schema.indexes[0],
+                &uk,
+                &ue,
+            )
+            .unwrap()
+            .expect("CI-collated UNIQUE lookup must prune to single shard");
+            assert_eq!(pruned, vec![row_gid]);
+            assert!(disj);
+        }
+
+        // 4. RANGE-partitioned table: leading-col RANGE scan on UNIQUE + exact value eq on Inverted
+        let part_rng = PartitionSpec::new_range(
+            "id".into(),
+            vec![
+                ("p0".into(), Some(Datum::Int64(100))),
+                ("p1".into(), Some(Datum::Int64(200))),
+                ("p2".into(), None),
+            ],
+            &cells,
+        )
+        .unwrap();
+        let mut rng_schema = mk_schema(
+            vec![
+                ("id", DataType::BigInt),
+                ("code", DataType::Varchar(Some(32))),
+                ("doc", DataType::Json),
+            ],
+            vec!["id"],
+            part_rng.clone(),
+        );
+        rng_schema.indexes = vec![
+            IndexDef {
+                index_id: 1,
+                name: "uq_id_code".into(),
+                columns: vec!["id".into(), "code".into()],
+                is_unique: true,
+                is_global: false,
+                kind: IndexKind::BTree,
+                state: IndexState::Ready,
+                col_desc: vec![],
+                prefix_lens: vec![],
+                visible: true,
+            },
+            IndexDef {
+                index_id: 2,
+                name: "inv_rng_doc".into(),
+                columns: vec!["doc".into()],
+                is_unique: false,
+                is_global: false,
+                kind: IndexKind::Inverted(InvertedIndexOptions::default()),
+                state: IndexState::Ready,
+                col_desc: vec![],
+                prefix_lens: vec![],
+                visible: true,
+            },
+        ];
+        // RANGE scan [110, 180) on UNIQUE(id, code) prunes to middle shard (c1 -> group 3)!
+        let s_r = codec::encode_index_key_ordered(1, 10, 1, &[Datum::Int64(110)], &[], None);
+        let e_r = codec::encode_index_key_ordered(1, 10, 1, &[Datum::Int64(180)], &[], None);
+        let (gr, dr) = prune_local_btree_index_range(
+            &spec,
+            &rng_schema,
+            &part_rng,
+            &rng_schema.indexes[0],
+            &s_r,
+            &e_r,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(gr, vec![3]);
+        assert!(dr);
+        // Exact JSON inverted value equality on RANGE(id) preserves ascending shard order [2, 3, 4]
+        let inv_s = codec::encode_inverted_val_prefix(
+            1,
+            10,
+            2,
+            1,
+            &CanonicalJsonVal::String("Tokyo".into()),
+        );
+        let inv_e = codec::prefix_end(&inv_s).unwrap();
+        let (gi, di) =
+            prune_local_inverted_index_range(&spec, &rng_schema, &part_rng, &inv_s, &inv_e)
+                .unwrap()
+                .unwrap();
+        assert_eq!(gi, vec![2, 3, 4]);
+        assert!(di);
+        // HASH table inverted scan returns None -> fans out across all active partition shards
+        assert!(
+            prune_local_inverted_index_range(&spec, &schema, &part_hash, &inv_s, &inv_e)
+                .unwrap()
+                .is_none()
+        );
     }
 }

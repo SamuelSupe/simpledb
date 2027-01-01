@@ -93,6 +93,27 @@ def_fns! {
     pub fn encode_inverted_index_key(tid: TenantId, t: TableId, idx: IndexId, pid: PathId, val: &CanonicalJsonVal, pk: &[u8]) -> Bytes { let mut b = data_pfx(tid, t, Some(DATA_TAG_INVERTED), 32 + pk.len()); b.put_u32(idx); b.put_u32(pid); encode_canonical_json_val(val, &mut b); b.put_slice(pk); b.freeze() }
     pub fn encode_inverted_val_prefix(tid: TenantId, t: TableId, idx: IndexId, pid: PathId, val: &CanonicalJsonVal) -> Bytes { encode_inverted_index_key(tid, t, idx, pid, val, &[]) }
     pub fn extract_pk_from_inverted_key(k: &[u8]) -> DbResult<&[u8]> { if k.len() >= 24 { skip_canonical_json_val(&k[23..]) } else { Err(cor("inverted index key too short")) } }
+    /// Extract the trailing encoded PK bytes from a local JSON inverted index key
+    /// (`[14B header | DATA_TAG_INVERTED | idx_id(4B) | path_id(4B) | canonical_json_val | pk_bytes]`).
+    pub fn extract_pk_from_inverted_index_key(k: &[u8]) -> DbResult<&[u8]> {
+        if k.len() >= 24 && k[14] == DATA_TAG_INVERTED {
+            skip_canonical_json_val(&k[23..])
+        } else {
+            Err(cor("inverted index key too short or wrong tag"))
+        }
+    }
+    /// True iff `[s, e)` is an exact value-equality prefix scan on a JSON inverted index
+    /// (`s = [14B header | DATA_TAG_INVERTED | idx_id(4B) | path_id(4B) | exact canonical_json_val]`,
+    /// `e = prefix_end(s)`), so all matching entries share identical bytes before trailing `pk_bytes`.
+    pub fn is_exact_inverted_val_eq_prefix(s: &[u8], e: &[u8]) -> bool {
+        if s.len() < 24 || s[14] != DATA_TAG_INVERTED {
+            return false;
+        }
+        let Ok(rem) = skip_canonical_json_val(&s[23..]) else {
+            return false;
+        };
+        rem.is_empty() && prefix_end(s).is_some_and(|pe| pe.as_ref() == e)
+    }
     pub fn encode_blob_key(tid: TenantId, t: TableId, pk: &[u8], col: u16) -> Bytes { let mut b = data_pfx(tid, t, Some(DATA_TAG_BLOB), pk.len() + 2); b.put_slice(pk); b.put_u16(col); b.freeze() }
     #[inline] pub fn encode_mvcc_row_logical_key(pk_bytes: &[u8]) -> Bytes { let mut b = BytesMut::with_capacity(1 + pk_bytes.len()); put_tag(&mut b, MVCC_SUBTAG_ROW).put_slice(pk_bytes); b.freeze() }
     #[inline] pub fn encode_mvcc_index_logical_key(idx: IndexId, idx_key_suffix: &[u8]) -> Bytes { let mut b = BytesMut::with_capacity(5 + idx_key_suffix.len()); put_tag(&mut b, MVCC_SUBTAG_INDEX).put_u32(idx); b.put_slice(idx_key_suffix); b.freeze() }
@@ -384,6 +405,64 @@ pub fn extract_pk_from_btree_index_key<'a>(
         };
     }
     Ok(cur)
+}
+/// Decode selected column slots (`target_slots`, in caller's desired output order) from the first
+/// `prefix_cols` columns of a BTree secondary index key or prefix
+/// (`[14B header | DATA_TAG_INDEX | idx_id(4B) | col_0 | ... | col_{prefix_cols - 1} | rest]`).
+///
+/// Non-target columns are skipped without allocating `Datum`s, and `col_desc` bit-inversion is
+/// respected. Returns `(decoded_datums, remaining_slice)` where `remaining_slice` begins
+/// immediately after column `prefix_cols - 1`.
+pub fn extract_btree_index_prefix_cols<'a>(
+    k: &'a [u8],
+    prefix_cols: usize,
+    col_desc: &[bool],
+    target_slots: &[usize],
+) -> DbResult<(Vec<Datum>, &'a [u8])> {
+    if k.len() < 19 || k[14] != DATA_TAG_INDEX {
+        return Err(cor("btree index key too short"));
+    }
+    if target_slots.iter().any(|&slot| slot >= prefix_cols) {
+        return Err(cor("btree index target slot out of range"));
+    }
+    let mut out = vec![Datum::Null; target_slots.len()];
+    let mut cur = &k[19..];
+    for i in 0..prefix_cols {
+        let is_desc = col_desc.get(i).copied().unwrap_or(false);
+        let needed = target_slots.contains(&i);
+        if needed {
+            let (d, next) = if is_desc {
+                decode_datum_memcomparable_desc(cur)?
+            } else {
+                decode_datum_memcomparable(cur)?
+            };
+            for (pos, &slot) in target_slots.iter().enumerate() {
+                if slot == i {
+                    out[pos] = d.clone();
+                }
+            }
+            cur = next;
+        } else {
+            cur = if is_desc {
+                skip_datum_memcomparable_desc(cur)?
+            } else {
+                skip_datum_memcomparable(cur)?
+            };
+        }
+    }
+    Ok((out, cur))
+}
+/// Extract the decoded `Datum` values for `target_slots` (e.g. partition columns) and any
+/// trailing bytes (empty for UNIQUE BTree keys without trailing PK; `pk_bytes` if appended)
+/// from a complete BTree index key (`col_count` indexed columns).
+#[inline]
+pub fn extract_btree_index_key_cols<'a>(
+    k: &'a [u8],
+    col_count: usize,
+    col_desc: &[bool],
+    target_slots: &[usize],
+) -> DbResult<(Vec<Datum>, &'a [u8])> {
+    extract_btree_index_prefix_cols(k, col_count, col_desc, target_slots)
 }
 /// True iff `[s, e)` is an exact full-column equality prefix scan on a BTree secondary index
 /// (`s = [14B header | DATA_TAG_INDEX | idx_id(4B) | exact col_count datums]`, `e = prefix_end(s)`),
@@ -1008,9 +1087,170 @@ pub enum RowColPatch {
     },
 }
 
-/// Apply `patches` directly to an encoded row payload on the shard leader.
-/// Returns `Ok(None)` when the row requires full schema-aware fallback (short legacy row,
-/// out-of-line `BlobRef`, or unexpected cell tag). Preserves exact NULL and overflow errors.
+enum PatchedCell<'a> {
+    Initial,
+    Null,
+    Int64(i64),
+    Ref(&'a Datum),
+    WideDec(String),
+}
+
+impl<'a> PatchedCell<'a> {
+    #[inline]
+    fn from_datum(d: &'a Datum) -> Self {
+        match d {
+            Datum::Null => Self::Null,
+            Datum::Int64(v) => Self::Int64(*v),
+            Datum::WideDecimal(w) => Self::WideDec(w.to_plain_string()),
+            other => Self::Ref(other),
+        }
+    }
+
+    #[inline]
+    fn encoded_len(&self, orig_len: usize) -> usize {
+        match self {
+            Self::Initial => orig_len,
+            Self::Null => 1,
+            Self::Int64(_) => 9,
+            Self::WideDec(s) => 5 + s.len(),
+            Self::Ref(d) => match d {
+                Datum::Null => 1,
+                Datum::Bool(_) => 2,
+                Datum::Date(_) => 5,
+                Datum::Int64(_)
+                | Datum::Float64(_)
+                | Datum::UInt64(_)
+                | Datum::Timestamp(_)
+                | Datum::Time(_) => 9,
+                Datum::Decimal(_) => 17,
+                Datum::String(s) => 5 + s.len(),
+                Datum::Bytes(b) => 5 + b.len(),
+                Datum::Jsonb(j) => 5 + j.as_bytes().len(),
+                Datum::Enum(_, l) => 7 + l.len(),
+                Datum::WideDecimal(w) => 5 + w.to_plain_string().len(),
+            },
+        }
+    }
+
+    #[inline]
+    fn encode_into(&self, orig: &[u8], out: &mut BytesMut) {
+        match self {
+            Self::Initial => out.put_slice(orig),
+            Self::Null => out.put_u8(CELL_NULL),
+            Self::Int64(v) => {
+                out.put_u8(CELL_INT64);
+                out.put_i64_le(*v);
+            }
+            Self::WideDec(s) => {
+                out.put_u8(CELL_WIDE_DECIMAL);
+                out.put_u32_le(s.len() as u32);
+                out.put_slice(s.as_bytes());
+            }
+            Self::Ref(d) => encode_inline_datum(d, out),
+        }
+    }
+
+    #[inline]
+    fn write_in_place(&self, dst: &mut [u8]) {
+        match self {
+            Self::Initial => {}
+            Self::Null => dst[0] = CELL_NULL,
+            Self::Int64(v) => {
+                dst[0] = CELL_INT64;
+                dst[1..9].copy_from_slice(&v.to_le_bytes());
+            }
+            Self::WideDec(s) => {
+                dst[0] = CELL_WIDE_DECIMAL;
+                dst[1..5].copy_from_slice(&(s.len() as u32).to_le_bytes());
+                dst[5..].copy_from_slice(s.as_bytes());
+            }
+            Self::Ref(d) => match d {
+                Datum::Null => dst[0] = CELL_NULL,
+                Datum::Bool(b) => {
+                    dst[0] = CELL_BOOL;
+                    dst[1] = u8::from(*b);
+                }
+                Datum::Int64(i) => {
+                    dst[0] = CELL_INT64;
+                    dst[1..9].copy_from_slice(&i.to_le_bytes());
+                }
+                Datum::Float64(f) => {
+                    dst[0] = CELL_FLOAT64;
+                    dst[1..9].copy_from_slice(&f.to_le_bytes());
+                }
+                Datum::UInt64(u) => {
+                    dst[0] = CELL_UINT64;
+                    dst[1..9].copy_from_slice(&u.to_le_bytes());
+                }
+                Datum::Date(dt) => {
+                    dst[0] = CELL_DATE;
+                    dst[1..5].copy_from_slice(&dt.to_le_bytes());
+                }
+                Datum::Timestamp(ts) => {
+                    dst[0] = CELL_TIMESTAMP;
+                    dst[1..9].copy_from_slice(&ts.to_le_bytes());
+                }
+                Datum::Time(tm) => {
+                    dst[0] = CELL_TIME;
+                    dst[1..9].copy_from_slice(&tm.to_le_bytes());
+                }
+                Datum::Decimal(dec) => {
+                    dst[0] = CELL_DECIMAL;
+                    dst[1..17].copy_from_slice(&dec.serialize());
+                }
+                Datum::String(s) => {
+                    dst[0] = CELL_STRING;
+                    dst[1..5].copy_from_slice(&(s.len() as u32).to_le_bytes());
+                    dst[5..].copy_from_slice(s.as_bytes());
+                }
+                Datum::Bytes(b) => {
+                    dst[0] = CELL_BYTES;
+                    dst[1..5].copy_from_slice(&(b.len() as u32).to_le_bytes());
+                    dst[5..].copy_from_slice(b);
+                }
+                Datum::Jsonb(j) => {
+                    let jb = j.as_bytes();
+                    dst[0] = CELL_JSONB_INLINE;
+                    dst[1..5].copy_from_slice(&(jb.len() as u32).to_le_bytes());
+                    dst[5..].copy_from_slice(jb);
+                }
+                Datum::Enum(r, l) => {
+                    dst[0] = CELL_ENUM;
+                    dst[1..5].copy_from_slice(&((2 + l.len()) as u32).to_le_bytes());
+                    dst[5..7].copy_from_slice(&r.to_le_bytes());
+                    dst[7..].copy_from_slice(l.as_bytes());
+                }
+                Datum::WideDecimal(w) => {
+                    let s = w.to_plain_string();
+                    dst[0] = CELL_WIDE_DECIMAL;
+                    dst[1..5].copy_from_slice(&(s.len() as u32).to_le_bytes());
+                    dst[5..].copy_from_slice(s.as_bytes());
+                }
+            },
+        }
+    }
+}
+
+struct TouchedCol<'a> {
+    col_idx: usize,
+    cell_start: usize,
+    cell_end: usize,
+    orig_tag: u8,
+    state: PatchedCell<'a>,
+}
+
+/// Apply `patches` directly to an encoded row payload via single-pass raw-byte splicing
+/// without decoding untouched columns into `Vec<StoredCell>` / `Vec<Datum>`.
+///
+/// - When every patched cell retains its exact encoded byte width (e.g. `IntDelta`, fixed-width
+///   `SetDatum` overwrites, or same-length `String`/`Bytes`/`Jsonb`), overwrites cells in-place
+///   inside a single copy of `raw`.
+/// - When any patched cell changes byte width (variable-length `SetDatum`, `NULL <-> non-NULL`,
+///   `WideDecimal`, etc.), splices untouched byte spans and newly encoded cells into one
+///   exact-capacity `BytesMut`.
+/// - Preserves exact MySQL left-to-right sequential evaluation across repeated patches,
+///   exact `NotNullViolation`/`DataOutOfRange` errors, untouched `CELL_JSONB_BLOB_REF` spans,
+///   and `Ok(None)` fallback for short legacy rows or touched `BlobRef`/unexpected tags.
 pub fn patch_encoded_row(raw: &[u8], expected_cols: usize, patches: &[RowColPatch]) -> DbResult<Option<Bytes>> {
     if patches.is_empty() {
         return Ok(Some(Bytes::copy_from_slice(raw)));
@@ -1020,103 +1260,127 @@ pub fn patch_encoded_row(raw: &[u8], expected_cols: usize, patches: &[RowColPatc
     if count < expected_cols {
         return Ok(None);
     }
-    // Ultra-fast in-place path: all patches are IntDelta -> zero Vec<StoredCell> decoding.
-    if patches.iter().all(|p| matches!(p, RowColPatch::IntDelta { .. })) {
-        let max_col = patches
-            .iter()
-            .map(|p| match p {
-                RowColPatch::IntDelta { col_idx, .. } => *col_idx as usize,
-                _ => 0,
-            })
-            .max()
-            .unwrap_or(0);
-        if max_col >= count {
+    let patch_col = |p: &RowColPatch| -> usize {
+        match *p {
+            RowColPatch::IntDelta { col_idx, .. } | RowColPatch::SetDatum { col_idx, .. } => {
+                col_idx as usize
+            }
+        }
+    };
+    let mut touched_indices: Vec<usize> = Vec::with_capacity(patches.len().min(16));
+    let mut max_col = 0usize;
+    for p in patches {
+        let ci = patch_col(p);
+        if ci >= count {
             return Ok(None);
         }
-        let mut buf: Option<BytesMut> = None;
-        for idx in 0..=max_col {
-            let tag = take(raw, &mut pos, 1)?[0];
-            let mut matched = false;
-            for p in patches {
-                let RowColPatch::IntDelta { col_idx, delta, sub, min, max, not_null } = *p else { continue };
-                if col_idx as usize != idx {
-                    continue;
-                }
-                matched = true;
-                match tag {
-                    CELL_NULL => {
-                        if not_null {
-                            return Err(DbError::NotNullViolation(format!("col#{col_idx}")));
-                        }
-                    }
-                    CELL_INT64 => {
-                        let val_off = pos;
-                        if val_off + 8 > raw.len() {
-                            return Err(cor("truncated INT64 cell in row"));
-                        }
-                        // MySQL left-to-right sequential evaluation: subsequent assignments on the
-                        // same column observe the updated value written by earlier assignments.
-                        let src_bytes = buf.as_deref().unwrap_or(raw);
-                        let cur = i64::from_le_bytes(src_bytes[val_off..val_off + 8].try_into().unwrap());
-                        let next = if sub { cur.checked_sub(delta) } else { cur.checked_add(delta) }
-                            .filter(|&v| v >= min && v <= max)
-                            .ok_or_else(|| DbError::DataOutOfRange(format!("integer out of range at col#{col_idx}")))?;
-                        let out = buf.get_or_insert_with(|| BytesMut::from(raw));
-                        out[val_off..val_off + 8].copy_from_slice(&next.to_le_bytes());
-                    }
-                    _ => return Ok(None),
-                }
-            }
-            if matched && tag == CELL_INT64 {
-                pos += 8;
-            } else if !matched || tag != CELL_NULL {
-                skip_cell(raw, &mut pos, tag)?;
-            }
+        if ci > max_col {
+            max_col = ci;
         }
-        return Ok(Some(match buf {
-            Some(b) => b.freeze(),
-            None => Bytes::copy_from_slice(raw),
-        }));
+        if !touched_indices.contains(&ci) {
+            touched_indices.push(ci);
+        }
     }
-    // General inline path for SetDatum or mixed IntDelta + SetDatum (MySQL left-to-right evaluation).
-    let mut cells = Vec::with_capacity(count);
-    decode_cells_core(raw, None, None, |_, c| cells.push(c))?;
-    if cells.len() < expected_cols {
-        return Ok(None);
+    touched_indices.sort_unstable();
+
+    // Single forward scan over cell boundaries up to `max_col`: zero decoding of untouched columns.
+    let mut touched: Vec<TouchedCol<'_>> = Vec::with_capacity(touched_indices.len());
+    let mut ti = 0usize;
+    for idx in 0..=max_col {
+        let cell_start = pos;
+        let tag = take(raw, &mut pos, 1)?[0];
+        skip_cell(raw, &mut pos, tag)?;
+        if ti < touched_indices.len() && idx == touched_indices[ti] {
+            touched.push(TouchedCol {
+                col_idx: idx,
+                cell_start,
+                cell_end: pos,
+                orig_tag: tag,
+                state: PatchedCell::Initial,
+            });
+            ti += 1;
+        }
     }
+
+    // Apply patches in exact left-to-right sequential order (MySQL UPDATE SET semantics).
     for p in patches {
+        let ci = patch_col(p);
+        let slot = touched
+            .binary_search_by_key(&ci, |t| t.col_idx)
+            .expect("touched column must exist");
+        let t = &mut touched[slot];
         match p {
             RowColPatch::IntDelta { col_idx, delta, sub, min, max, not_null } => {
-                let idx = *col_idx as usize;
-                let Some(src_cell) = cells.get(idx) else {
-                    return Ok(None);
+                let cur_opt = match &t.state {
+                    PatchedCell::Initial => match t.orig_tag {
+                        CELL_NULL => None,
+                        CELL_INT64 => Some(i64::from_le_bytes(
+                            raw[t.cell_start + 1..t.cell_start + 9].try_into().unwrap(),
+                        )),
+                        _ => return Ok(None),
+                    },
+                    PatchedCell::Null => None,
+                    PatchedCell::Int64(v) => Some(*v),
+                    PatchedCell::Ref(Datum::Null) => None,
+                    PatchedCell::Ref(Datum::Int64(v)) => Some(*v),
+                    PatchedCell::Ref(_) | PatchedCell::WideDec(_) => return Ok(None),
                 };
-                match src_cell {
-                    StoredCell::Inline(Datum::Null) => {
+                match cur_opt {
+                    None => {
                         if *not_null {
                             return Err(DbError::NotNullViolation(format!("col#{col_idx}")));
                         }
-                        cells[idx] = StoredCell::Inline(Datum::Null);
+                        t.state = PatchedCell::Null;
                     }
-                    StoredCell::Inline(Datum::Int64(cur)) => {
+                    Some(cur) => {
                         let next = if *sub { cur.checked_sub(*delta) } else { cur.checked_add(*delta) }
                             .filter(|&v| v >= *min && v <= *max)
-                            .ok_or_else(|| DbError::DataOutOfRange(format!("integer out of range at col#{col_idx}")))?;
-                        cells[idx] = StoredCell::Inline(Datum::Int64(next));
+                            .ok_or_else(|| {
+                                DbError::DataOutOfRange(format!("integer out of range at col#{col_idx}"))
+                            })?;
+                        t.state = PatchedCell::Int64(next);
                     }
-                    _ => return Ok(None),
                 }
             }
-            RowColPatch::SetDatum { col_idx, value } => {
-                let Some(cell) = cells.get_mut(*col_idx as usize) else { return Ok(None); };
-                if matches!(cell, StoredCell::BlobRef(_)) {
+            RowColPatch::SetDatum { value, .. } => {
+                if t.orig_tag == CELL_JSONB_BLOB_REF {
                     return Ok(None);
                 }
-                *cell = StoredCell::Inline(value.clone());
+                t.state = PatchedCell::from_datum(value);
             }
         }
     }
-    Ok(Some(try_encode_row_cells(&cells)?))
+
+    // Fast path A: all touched cells keep identical byte width -> in-place overwrite into 1 copy.
+    let mut all_same_size = true;
+    let mut total_len = raw.len();
+    for t in &touched {
+        let old_len = t.cell_end - t.cell_start;
+        let new_len = t.state.encoded_len(old_len);
+        if new_len != old_len {
+            all_same_size = false;
+            total_len = total_len - old_len + new_len;
+        }
+    }
+    if all_same_size {
+        let mut out = BytesMut::from(raw);
+        for t in &touched {
+            t.state.write_in_place(&mut out[t.cell_start..t.cell_end]);
+        }
+        return Ok(Some(out.freeze()));
+    }
+
+    // Fast path B: single exact-capacity raw-byte splice without decoding any untouched columns.
+    let mut out = BytesMut::with_capacity(total_len);
+    let mut cursor = 0usize;
+    for t in &touched {
+        out.put_slice(&raw[cursor..t.cell_start]);
+        t.state.encode_into(&raw[t.cell_start..t.cell_end], &mut out);
+        cursor = t.cell_end;
+    }
+    out.put_slice(&raw[cursor..]);
+    debug_assert_eq!(out.len(), total_len);
+    Ok(Some(out.freeze()))
 }
 
 // ---------------------------------------------------------------------------
@@ -1891,5 +2155,186 @@ mod patch_row_tests {
         let full = encode_index_key_ordered(1, 7, 3, &vals, &desc, None);
         let fe = prefix_end(&full).unwrap();
         assert!(is_exact_btree_index_eq_prefix(&full, &fe, 3, &desc));
+    }
+
+    #[test]
+    fn unique_btree_col_extraction_asc_desc_collation_nulls_and_inverted_pk() {
+        let pk = encode_pk_suffix(&[Datum::Int64(9001), Datum::String("k".into())]);
+        let uca = crate::collation::normalize_str_datum("Tokyo", crate::Collation::Utf8mb4GeneralCi);
+        let wide = Datum::WideDecimal(Box::new(
+            "123456789012345678901234567890.123456789".parse().unwrap(),
+        ));
+        let vals = vec![
+            Datum::String("alice@example.com".into()),
+            Datum::Int64(-42),
+            uca.clone(),
+            Datum::Timestamp(1_700_000_000_123_456),
+            wide.clone(),
+            Datum::Enum(2, "pro".into()),
+        ];
+        let desc = [true, false, true, false, true, false];
+        // Standard UNIQUE key (no trailing PK)
+        let uq_key = encode_index_key_ordered(9, 44, 5, &vals, &desc, None);
+        let (extracted, trailing) =
+            extract_btree_index_key_cols(&uq_key, vals.len(), &desc, &[2, 1, 5, 0]).unwrap();
+        assert!(trailing.is_empty());
+        assert_eq!(extracted, vec![uca.clone(), Datum::Int64(-42), Datum::Enum(2, "pro".into()), Datum::String("alice@example.com".into())]);
+
+        // Prefix extraction stops at prefix_cols and returns exact byte offset before remaining cols
+        let (pfx_vals, rem) = extract_btree_index_prefix_cols(&uq_key, 3, &desc, &[2, 1]).unwrap();
+        assert_eq!(pfx_vals, vec![uca.clone(), Datum::Int64(-42)]);
+        assert!(!rem.is_empty());
+        let cut = uq_key.len() - rem.len();
+        let exact_3_pfx = encode_index_key_ordered(9, 44, 5, &vals[..3], &desc[..3], None);
+        assert_eq!(&uq_key[..cut], exact_3_pfx.as_ref());
+
+        // UNIQUE key with NULLs + trailing PK
+        let null_vals = vec![Datum::Null, Datum::Int64(77), Datum::Null];
+        let null_desc = [true, false, false];
+        let null_key = encode_index_key_ordered(9, 44, 5, &null_vals, &null_desc, Some(&pk));
+        let (nv, tr) = extract_btree_index_key_cols(&null_key, 3, &null_desc, &[1, 0]).unwrap();
+        assert_eq!(nv, vec![Datum::Int64(77), Datum::Null]);
+        assert_eq!(tr, pk.as_ref());
+
+        // Error cases: wrong tag, short key, slot out of bounds
+        let row_key = encode_row_key(9, 44, &[Datum::Int64(1)]);
+        assert!(extract_btree_index_key_cols(&row_key, 1, &[], &[0]).is_err());
+        assert!(extract_btree_index_key_cols(&uq_key, vals.len(), &desc, &[99]).is_err());
+        assert!(extract_btree_index_key_cols(&uq_key[..10], 1, &[], &[0]).is_err());
+
+        // Local JSON Inverted index PK extraction across ALL CanonicalJsonVal variants
+        let json_vals = vec![
+            CanonicalJsonVal::Null,
+            CanonicalJsonVal::Bool(false),
+            CanonicalJsonVal::Bool(true),
+            CanonicalJsonVal::from_i64(0),
+            CanonicalJsonVal::from_i64(-9_876_543_210),
+            CanonicalJsonVal::from_i64(9_876_543_210),
+            CanonicalJsonVal::number(std::f64::consts::PI),
+            CanonicalJsonVal::number(1e250),
+            CanonicalJsonVal::number(-1e250),
+            CanonicalJsonVal::number(1e-250),
+            CanonicalJsonVal::number(-1e-250),
+            CanonicalJsonVal::String(String::new()),
+            CanonicalJsonVal::String("short".into()),
+            CanonicalJsonVal::String("multi-chunk-utf8-東京-payload-0123456789".into()),
+            CanonicalJsonVal::Container,
+        ];
+        for (i, jv) in json_vals.iter().enumerate() {
+            let ik = encode_inverted_index_key(9, 44, 8, (i as u32) + 1, jv, &pk);
+            assert_eq!(
+                extract_pk_from_inverted_index_key(&ik).unwrap(),
+                pk.as_ref(),
+                "failed inverted PK extraction for variant #{i}: {jv:?}"
+            );
+            let vp = encode_inverted_val_prefix(9, 44, 8, (i as u32) + 1, jv);
+            let ve = prefix_end(&vp).unwrap();
+            assert!(is_exact_inverted_val_eq_prefix(&vp, &ve));
+            assert!(!is_exact_inverted_val_eq_prefix(&ik, &ve));
+        }
+        // Wrong tag / truncated inverted key must fail
+        assert!(extract_pk_from_inverted_index_key(&uq_key).is_err());
+        assert!(extract_pk_from_inverted_index_key(&row_key).is_err());
+        assert!(extract_pk_from_inverted_index_key(&[0u8; 20]).is_err());
+        assert!(!is_exact_inverted_val_eq_prefix(&uq_key, &prefix_end(&uq_key).unwrap()));
+    }
+
+    #[test]
+    fn patch_encoded_row_exhaustive_all_datum_types_splicing_and_blob_ref() {
+        let wide1 = Datum::WideDecimal(Box::new("999999999999999999999999999999.0001".parse().unwrap()));
+        let wide2 = Datum::WideDecimal(Box::new("-12345678901234567890123456789012345.99".parse().unwrap()));
+        let jb1 = Datum::Jsonb(Jsonb::from_json_str(r#"{"a":1,"b":"x"}"#).unwrap());
+        let jb2 = Datum::Jsonb(Jsonb::from_json_str(r#"{"a":2,"b":"longer_json_val","arr":[1,2,3]}"#).unwrap());
+        let cells = vec![
+            StoredCell::Inline(Datum::Int64(10)),
+            StoredCell::Inline(Datum::UInt64(20)),
+            StoredCell::Inline(Datum::Float64(1.5)),
+            StoredCell::Inline(Datum::Bool(false)),
+            StoredCell::Inline(Datum::Date(19_000)),
+            StoredCell::Inline(Datum::Timestamp(1_700_000_000_000_000)),
+            StoredCell::Inline(Datum::Time(3_600_000_000)),
+            StoredCell::Inline(Datum::Decimal(Decimal::new(12345, 2))),
+            StoredCell::Inline(Datum::String("pending".into())),
+            StoredCell::Inline(Datum::Bytes(Bytes::from_static(b"abcd"))),
+            StoredCell::Inline(jb1),
+            StoredCell::Inline(Datum::Enum(1, "free".into())),
+            StoredCell::Inline(wide1),
+            StoredCell::Inline(Datum::Null),
+            StoredCell::BlobRef(BlobRef { col_id: 15, byte_len: 8192, fingerprint: 0xdead_beef }),
+        ];
+        let raw = try_encode_row_cells(&cells).unwrap();
+
+        let ref_apply = |orig: &[StoredCell], patches: &[RowColPatch]| -> Bytes {
+            let mut c = orig.to_vec();
+            for p in patches {
+                match p {
+                    RowColPatch::IntDelta { col_idx, delta, sub, .. } => {
+                        if let StoredCell::Inline(Datum::Int64(v)) = c[*col_idx as usize] {
+                            c[*col_idx as usize] = StoredCell::Inline(Datum::Int64(
+                                if *sub { v - *delta } else { v + *delta },
+                            ));
+                        }
+                    }
+                    RowColPatch::SetDatum { col_idx, value } => {
+                        c[*col_idx as usize] = StoredCell::Inline(value.clone());
+                    }
+                }
+            }
+            try_encode_row_cells(&c).unwrap()
+        };
+
+        // 1. Same-size in-place overwrites across fixed-width + same-length varlen types
+        let same_size_patches = vec![
+            RowColPatch::IntDelta { col_idx: 0, delta: 5, sub: false, min: i64::MIN, max: i64::MAX, not_null: true },
+            RowColPatch::SetDatum { col_idx: 1, value: Datum::UInt64(999) },
+            RowColPatch::SetDatum { col_idx: 2, value: Datum::Float64(-42.25) },
+            RowColPatch::SetDatum { col_idx: 3, value: Datum::Bool(true) },
+            RowColPatch::SetDatum { col_idx: 4, value: Datum::Date(20_000) },
+            RowColPatch::SetDatum { col_idx: 5, value: Datum::Timestamp(1_800_000_000_000_000) },
+            RowColPatch::SetDatum { col_idx: 6, value: Datum::Time(-7_200_000_000) },
+            RowColPatch::SetDatum { col_idx: 7, value: Datum::Decimal(Decimal::new(-98765, 3)) },
+            RowColPatch::SetDatum { col_idx: 8, value: Datum::String("shipped".into()) }, // 7 bytes == 7 bytes
+            RowColPatch::SetDatum { col_idx: 9, value: Datum::Bytes(Bytes::from_static(b"WXYZ")) }, // 4 == 4
+            RowColPatch::SetDatum { col_idx: 11, value: Datum::Enum(2, "paid".into()) }, // 4 == 4
+            RowColPatch::SetDatum { col_idx: 13, value: Datum::Null },
+        ];
+        let p1 = patch_encoded_row(&raw, cells.len(), &same_size_patches).unwrap().unwrap();
+        assert_eq!(p1.len(), raw.len(), "same-size patches must preserve exact length");
+        assert_eq!(p1, ref_apply(&cells, &same_size_patches));
+
+        // 2. Variable-length grow/shrink + NULL <-> non-NULL + WideDecimal + Jsonb + untouched BlobRef
+        let varlen_patches = vec![
+            RowColPatch::SetDatum { col_idx: 8, value: Datum::String("a_much_longer_status_string_🚀".into()) },
+            RowColPatch::SetDatum { col_idx: 9, value: Datum::Null }, // non-NULL -> NULL
+            RowColPatch::SetDatum { col_idx: 10, value: jb2 },
+            RowColPatch::SetDatum { col_idx: 11, value: Datum::Enum(3, "enterprise".into()) },
+            RowColPatch::SetDatum { col_idx: 12, value: wide2 },
+            RowColPatch::SetDatum { col_idx: 13, value: Datum::String("was_null_now_string".into()) }, // NULL -> non-NULL
+            // Repeated sequential patches on col 0: SetDatum(100) then IntDelta(-35) => 65
+            RowColPatch::SetDatum { col_idx: 0, value: Datum::Int64(100) },
+            RowColPatch::IntDelta { col_idx: 0, delta: 35, sub: true, min: i64::MIN, max: i64::MAX, not_null: true },
+        ];
+        let p2 = patch_encoded_row(&raw, cells.len(), &varlen_patches).unwrap().unwrap();
+        assert_eq!(p2, ref_apply(&cells, &varlen_patches));
+        // Untouched BlobRef at col 14 must be preserved verbatim
+        let dec2 = decode_row_cells(&p2).unwrap();
+        assert!(matches!(
+            dec2[14],
+            StoredCell::BlobRef(BlobRef { col_id: 15, byte_len: 8192, fingerprint: 0xdead_beef })
+        ));
+
+        // 3. Touching BlobRef at col 14 MUST return Ok(None) for schema-aware fallback
+        let blob_touch = vec![RowColPatch::SetDatum { col_idx: 14, value: Datum::Null }];
+        assert!(patch_encoded_row(&raw, cells.len(), &blob_touch).unwrap().is_none());
+
+        // 4. SetDatum(Null) then IntDelta(not_null: true) MUST return NotNullViolation
+        let set_null_then_delta = vec![
+            RowColPatch::SetDatum { col_idx: 0, value: Datum::Null },
+            RowColPatch::IntDelta { col_idx: 0, delta: 1, sub: false, min: i64::MIN, max: i64::MAX, not_null: true },
+        ];
+        assert!(matches!(
+            patch_encoded_row(&raw, cells.len(), &set_null_then_delta),
+            Err(DbError::NotNullViolation(_))
+        ));
     }
 }
