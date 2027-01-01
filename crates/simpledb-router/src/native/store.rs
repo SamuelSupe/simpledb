@@ -3058,15 +3058,16 @@ mod tests {
 
     fn test_spec() -> ClusterSpec {
         let mut streams = BTreeMap::new();
-        streams.insert("c0".into(), [1, 2, 3]);
-        streams.insert("c1".into(), [1, 2, 3]);
-        streams.insert("c2".into(), [1, 2, 3]);
+        streams.insert("c0".into(), vec![1, 2, 3]);
+        streams.insert("c1".into(), vec![1, 2, 3]);
+        streams.insert("c2".into(), vec![1, 2, 3]);
         ClusterSpec {
             identity: Identity {
                 cluster_uuid: Uuid::new_v4(),
                 generation: 1,
             },
             bootstrap_id: Uuid::new_v4(),
+            voters: 3,
             placement: Placement::PreferZone,
             scheduling: Scheduling::default(),
             dr: Backup {
@@ -3090,7 +3091,7 @@ mod tests {
                     data: true,
                 })
                 .collect(),
-            meta: [1, 2, 3],
+            meta: vec![1, 2, 3],
             streams,
             default_cell: "c0".into(),
         }
