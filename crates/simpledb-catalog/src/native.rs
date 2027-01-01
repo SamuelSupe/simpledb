@@ -545,18 +545,69 @@ mod legacy_v1 {
     }
 }
 
+fn v2_request_valid(r: &membership::Request) -> bool {
+    match &r.intent {
+        membership::Intent::Repair(rep) => {
+            rep.witnesses.len() >= 2 && rep.group != 0 && rep.peer != 0 && rep.source != 0
+        }
+        _ => true,
+    }
+}
+
+fn v2_job_valid(j: &membership::Job) -> bool {
+    v2_request_valid(&j.request)
+}
+
+fn v2_directory_valid(d: &Directory) -> bool {
+    !d.placements.is_empty()
+        && d.placements.values().all(|p| {
+            simpledb_common::native::validate_voters(p.group.voters.len()).is_ok()
+                && p.group.voters.len() == p.peers.len()
+        })
+        && d.fleet.current.as_ref().is_none_or(v2_job_valid)
+}
+
+fn v2_image_valid(img: &Image) -> bool {
+    v2_directory_valid(&img.layout) && img.history.values().all(v2_job_valid)
+}
+
+fn v2_meta_command_valid(cmd: &MetaCommand) -> bool {
+    match cmd {
+        MetaCommand::Schedule(c) => match c.as_ref() {
+            membership::Command::Submit(req, _) => v2_request_valid(req),
+            _ => true,
+        },
+        _ => true,
+    }
+}
+
 /// Decode a persisted bincode `Directory`, supporting both variable-voter and legacy 3-voter images.
 pub fn decode_directory(bytes: &[u8], limit: u64) -> DbResult<Directory> {
     use bincode::Options as _;
-    let opts = bincode::options()
+    let strict = bincode::options()
+        .with_fixint_encoding()
+        .reject_trailing_bytes()
+        .with_limit(limit);
+    if let Ok(d) = strict.deserialize::<Directory>(bytes)
+        && v2_directory_valid(&d)
+    {
+        return Ok(d);
+    }
+    if let Ok(d) = strict.deserialize::<legacy_v1::LegacyDirectory>(bytes) {
+        return Ok(Directory::from(d));
+    }
+    let lenient = bincode::options()
         .with_fixint_encoding()
         .allow_trailing_bytes()
         .with_limit(limit);
-    opts.deserialize::<Directory>(bytes)
-        .or_else(|_| {
-            opts.deserialize::<legacy_v1::LegacyDirectory>(bytes)
-                .map(Directory::from)
-        })
+    if let Ok(d) = lenient.deserialize::<Directory>(bytes)
+        && v2_directory_valid(&d)
+    {
+        return Ok(d);
+    }
+    lenient
+        .deserialize::<legacy_v1::LegacyDirectory>(bytes)
+        .map(Directory::from)
         .map_err(bad)
 }
 
@@ -955,14 +1006,23 @@ impl MetaMachine {
 #[async_trait]
 impl StateMachine for MetaMachine {
     async fn apply(&self, at: Position, command: &[u8]) -> DbResult<Vec<u8>> {
+        use bincode::Options as _;
         if !self.valid_position(at) {
             return Err(bad("wrong Meta group"));
         }
-        let cmd: MetaCommand = bincode::deserialize(command)
-            .or_else(|_| {
-                bincode::deserialize::<legacy_v1::LegacyMetaCommand>(command).map(MetaCommand::from)
-            })
-            .map_err(bad)?;
+        let opts = bincode::options()
+            .with_fixint_encoding()
+            .reject_trailing_bytes();
+        let cmd: MetaCommand = match opts.deserialize::<MetaCommand>(command) {
+            Ok(c) if v2_meta_command_valid(&c) => c,
+            v2_res => match opts.deserialize::<legacy_v1::LegacyMetaCommand>(command) {
+                Ok(legacy) => MetaCommand::from(legacy),
+                Err(legacy_err) => match v2_res {
+                    Ok(c) => c,
+                    Err(_) => return Err(bad(legacy_err)),
+                },
+            },
+        };
         let out = bincode::serialize(&self.execute(at, cmd)).map_err(bad)?;
         self.last_applied_index
             .fetch_max(at.index, std::sync::atomic::Ordering::AcqRel);
@@ -1043,21 +1103,31 @@ impl MetaMachine {
         let opts = bincode::options()
             .with_fixint_encoding()
             .reject_trailing_bytes();
+        let is_valid_v2 = |i: &Option<Image>| {
+            i.as_ref()
+                .is_none_or(|img| v2_image_valid(img) && img.layout.validate(&self.spec).is_ok())
+        };
         let (pos, image): (Position, Option<Image>) = opts
-            .deserialize(bytes)
-            .or_else(|_| {
+            .deserialize::<(Position, Option<Image>)>(bytes)
+            .ok()
+            .filter(|(_, i)| is_valid_v2(i))
+            .or_else(|| {
                 opts.deserialize::<(Position, Option<LegacyImage>)>(bytes)
+                    .ok()
                     .map(|(p, i)| (p, i.map(Image::from)))
+                    .filter(|(_, i)| is_valid_v2(i))
             })
-            .or_else(|_| {
+            .or_else(|| {
                 opts.deserialize::<(Position, Option<legacy_v1::LegacyV1Image>)>(bytes)
+                    .ok()
                     .map(|(p, i)| (p, i.map(Image::from)))
             })
-            .or_else(|_| {
+            .map(Ok)
+            .unwrap_or_else(|| {
                 opts.deserialize::<(Position, Option<legacy_v1::LegacyV0Image>)>(bytes)
                     .map(|(p, i)| (p, i.map(Image::from)))
-            })
-            .map_err(bad)?;
+                    .map_err(bad)
+            })?;
         let image = image.ok_or_else(|| bad("empty meta checkpoint"))?;
         image.layout.validate(&self.spec)?;
         if image.buckets.len() != 4096
@@ -1394,13 +1464,43 @@ mod tests {
             admission: admission::Admission,
             buckets: Vec<u64>,
         }
+        #[derive(Serialize)]
+        enum LegacyScheduleCommandOut {
+            Submit(LegacyRequestOut, membership::Resources),
+        }
+        #[derive(Serialize)]
+        #[allow(dead_code)]
+        enum LegacyMetaCommandOut {
+            Bootstrap {
+                id: Uuid,
+                digest: [u8; 32],
+                lineage: Uuid,
+            },
+            Schedule(Box<LegacyScheduleCommandOut>),
+        }
 
-        let spec = Arc::new(
-            ClusterSpec::parse(include_bytes!(
-                "../../../deploy/native/cluster.example.json"
-            ))
-            .unwrap(),
-        );
+        // Construct a 4-node 3-voter spec where EVERY group starts with node 2 (`[2, 3, 1]`),
+        // exercising the exact 24-byte `[2, 3, 1]` == `Vec` len=2 + `[3, 1]` bincode ambiguity
+        // AND the 16-byte `[1, 2]` == `Vec` len=1 + `[2]` ambiguity on `Repair.witnesses`.
+        let mut raw_spec = ClusterSpec::parse(include_bytes!(
+            "../../../deploy/native/cluster.example.json"
+        ))
+        .unwrap();
+        let mut n4 = raw_spec.nodes[0].clone();
+        n4.id = 4;
+        n4.store_id = Uuid::new_v4();
+        n4.host = "db-4".into();
+        n4.zone = Some("zone-4".into());
+        n4.sql = "http://127.0.0.1:19004".into();
+        n4.internal = "http://127.0.0.1:19104".into();
+        raw_spec.nodes.push(n4);
+        raw_spec.meta = vec![2, 3, 1];
+        raw_spec.streams = BTreeMap::from([
+            ("ls-0".into(), vec![2, 3, 1]),
+            ("ls-1".into(), vec![2, 3, 1]),
+        ]);
+        raw_spec.validate().unwrap();
+        let spec = Arc::new(raw_spec);
         let at = Position {
             group: spec.groups().next().unwrap().uuid,
             term: 1,
@@ -1408,22 +1508,23 @@ mod tests {
         };
         let dir = Directory::initial(&spec, at);
         let job_id = Uuid::new_v4();
+        let legacy_repair = || LegacyRepairOut {
+            group: META,
+            peer: 3,
+            source: 3,
+            witnesses: [1, 2],
+            term: 1,
+            leader: 1,
+            meta_term: 1,
+            elapsed_ms: 60_000,
+            observations: 3,
+            cause: membership::Failure::Offline,
+        };
         let legacy_job = LegacyJobOut {
             request: LegacyRequestOut {
                 job: job_id,
                 expected: 1,
-                intent: LegacyIntentOut::Repair(LegacyRepairOut {
-                    group: META,
-                    peer: 3,
-                    source: 3,
-                    witnesses: [1, 2],
-                    term: 1,
-                    leader: 1,
-                    meta_term: 1,
-                    elapsed_ms: 60_000,
-                    observations: 3,
-                    cause: membership::Failure::Offline,
-                }),
+                intent: LegacyIntentOut::Repair(legacy_repair()),
             },
             accepted: at,
             phase: membership::Phase::Completed,
@@ -1480,12 +1581,22 @@ mod tests {
         let legacy_dir_bytes = bincode::serialize(&legacy_dir).unwrap();
         let decoded_dir = decode_directory(&legacy_dir_bytes, 64 << 20).unwrap();
         decoded_dir.validate(&spec).unwrap();
-        assert_eq!(decoded_dir.placements[&META].group.voters, vec![1, 2, 3]);
+        assert_eq!(decoded_dir.placements[&META].group.voters, vec![2, 3, 1]);
+        assert_eq!(decoded_dir.placements[&2].group.voters, vec![2, 3, 1]);
 
+        let mut rec = Recovery::new(&spec, Uuid::new_v4());
+        rec.active = Some(simpledb_common::native::Published {
+            identity: spec.identity,
+            sequence: 1,
+            round: 1,
+            strict_delta: false,
+            through: Default::default(),
+            manifest: [7; 32],
+        });
         let legacy_img = LegacyV1ImageOut {
             history: BTreeMap::from([(job_id, legacy_job)]),
             layout: legacy_dir,
-            recovery: Recovery::new(&spec, Uuid::new_v4()),
+            recovery: rec,
             objects: Objects::default(),
             admission: Default::default(),
             buckets: (0..4096)
@@ -1493,8 +1604,13 @@ mod tests {
                 .collect(),
         };
         let legacy_snap = bincode::serialize(&(at, Some(legacy_img))).unwrap();
-        let machine = MetaMachine::new(spec);
+        let machine = MetaMachine::new(spec.clone());
         machine.restore(at, &legacy_snap).await.unwrap();
+        let MetaReply::Directory(restored_dir) = machine.query(&MetaQuery::Directory).unwrap()
+        else {
+            panic!("expected restored Directory");
+        };
+        assert_eq!(restored_dir.placements[&META].group.voters, vec![2, 3, 1]);
         let MetaReply::Job(Some(restored_job)) = machine.query(&MetaQuery::Job(job_id)).unwrap()
         else {
             panic!("expected restored historical repair job");
@@ -1503,5 +1619,35 @@ mod tests {
             panic!("expected Repair intent");
         };
         assert_eq!(rep.witnesses, vec![1, 2]);
+
+        // Replay a legacy MetaCommand::Schedule(Submit(Repair { witnesses: [1, 2] })) through MetaMachine::apply!
+        let wal_job_id = Uuid::new_v4();
+        let legacy_cmd = LegacyMetaCommandOut::Schedule(Box::new(LegacyScheduleCommandOut::Submit(
+            LegacyRequestOut {
+                job: wal_job_id,
+                expected: restored_dir.fleet.revision,
+                intent: LegacyIntentOut::Repair(legacy_repair()),
+            },
+            membership::Resources {
+                degraded: false,
+                free: BTreeMap::from([(4, spec.dr.reserve_disk_bytes + (4 << 20))]),
+                bytes: BTreeMap::new(),
+            },
+        )));
+        let raw_wal = bincode::serialize(&legacy_cmd).unwrap();
+        let next_pos = Position {
+            index: at.index + 1,
+            ..at
+        };
+        let reply_bytes = machine.apply(next_pos, &raw_wal).await.unwrap();
+        let reply: DbResult<MetaReply> = bincode::deserialize(&reply_bytes).unwrap();
+        let MetaReply::Job(Some(replayed_job)) = reply.unwrap() else {
+            panic!("expected replayed legacy Repair job to succeed");
+        };
+        assert_eq!(replayed_job.request.job, wal_job_id);
+        let membership::Intent::Repair(replayed_rep) = replayed_job.request.intent else {
+            panic!("expected Repair intent");
+        };
+        assert_eq!(replayed_rep.witnesses, vec![1, 2]);
     }
 }

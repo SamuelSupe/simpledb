@@ -267,21 +267,24 @@ impl<B: WalBackend> Journal<B> {
                     .with_fixint_encoding()
                     .reject_trailing_bytes()
                     .with_limit(b.len() as u64);
-                opts.deserialize::<Replica>(&b).or_else(|_| {
-                    opts.deserialize::<LegacyReplica>(&b)
-                        .map(|r| Replica {
-                            identity: r.identity,
-                            group: simpledb_common::native::Group {
-                                id: r.group.id,
-                                uuid: r.group.uuid,
-                                name: r.group.name,
-                                voters: r.group.voters.to_vec(),
-                            },
-                            peer: r.peer,
-                            learner: r.learner,
-                        })
-                        .map_err(fault)
-                })
+                if let Ok(r) = opts.deserialize::<Replica>(&b)
+                    && simpledb_common::native::validate_voters(r.group.voters.len()).is_ok()
+                {
+                    return Ok(r);
+                }
+                opts.deserialize::<LegacyReplica>(&b)
+                    .map(|r| Replica {
+                        identity: r.identity,
+                        group: simpledb_common::native::Group {
+                            id: r.group.id,
+                            uuid: r.group.uuid,
+                            name: r.group.name,
+                            voters: r.group.voters.to_vec(),
+                        },
+                        peer: r.peer,
+                        learner: r.learner,
+                    })
+                    .map_err(fault)
             })
             .transpose()
     }
@@ -911,29 +914,33 @@ mod isolation_tests {
         let dir = tempfile::tempdir().unwrap();
         let journal = Journal::open(dir.path()).unwrap();
         let id = uuid::Uuid::new_v4();
-        let group_uuid = uuid::Uuid::new_v4();
-        let legacy = LegacyReplica {
-            identity: simpledb_common::native::Identity {
-                cluster_uuid: id,
-                generation: 1,
-            },
-            group: LegacyGroup {
-                id: 2,
-                uuid: group_uuid,
-                name: "ls-0".into(),
-                voters: [1, 2, 3],
-            },
-            peer: 2,
-            learner: false,
-        };
-        let mut batch = RaftEngineBatch::default();
-        batch
-            .put_kv(2, BIND.to_vec(), bincode::serialize(&legacy).unwrap())
-            .unwrap();
-        journal.write(batch).unwrap();
-        let loaded = journal.binding(2).unwrap().unwrap();
-        assert_eq!(loaded.peer, 2);
-        assert_eq!(loaded.group.uuid, group_uuid);
-        assert_eq!(loaded.group.voters, vec![1, 2, 3]);
+        // Cover all three starting-voter permutations, specifically including `[2, 3, 1]`
+        // (exact 24-byte `Vec<u64>` len=2 ambiguity against `[u64; 3]`).
+        for (group_id, voters) in [(2u64, [1, 2, 3]), (3u64, [2, 3, 1]), (4u64, [3, 1, 2])] {
+            let group_uuid = uuid::Uuid::new_v4();
+            let legacy = LegacyReplica {
+                identity: simpledb_common::native::Identity {
+                    cluster_uuid: id,
+                    generation: 1,
+                },
+                group: LegacyGroup {
+                    id: group_id,
+                    uuid: group_uuid,
+                    name: format!("ls-{}", group_id - 2),
+                    voters,
+                },
+                peer: 2,
+                learner: false,
+            };
+            let mut batch = RaftEngineBatch::default();
+            batch
+                .put_kv(group_id, BIND.to_vec(), bincode::serialize(&legacy).unwrap())
+                .unwrap();
+            journal.write(batch).unwrap();
+            let loaded = journal.binding(group_id).unwrap().unwrap();
+            assert_eq!(loaded.peer, 2);
+            assert_eq!(loaded.group.uuid, group_uuid);
+            assert_eq!(loaded.group.voters, voters.to_vec());
+        }
     }
 }

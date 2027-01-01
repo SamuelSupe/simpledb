@@ -117,25 +117,24 @@ fn majority<'a>(
         return Err("automatic repair requires at least three voters");
     }
     let need = simpledb_common::native::quorum(target_voters);
+    if observed.iter().any(|s| s.peer == lost) {
+        return Err("suspect voter is still healthy");
+    }
     let leader = observed
         .iter()
         .copied()
-        .find(|s| s.is_leader())
+        .filter(|s| s.is_leader())
+        .max_by_key(|s| s.term)
         .ok_or("waiting for elected leader and majority")?;
-    if leader.peer == lost
-        || observed.iter().any(|s| s.peer == lost)
-        || observed.len() < need
-        || observed
-            .iter()
-            .any(|s| s.leader != leader.peer || s.term != leader.term)
-    {
-        return Err("surviving quorum has not confirmed a common leader and term");
-    }
     if leader.last_ack_ms.get(&lost).is_some_and(|age| *age < 1500) {
         return Err("Raft replies still observed");
     }
     let mut witness_peers = Vec::with_capacity(observed.len());
-    for s in observed {
+    for s in observed
+        .iter()
+        .copied()
+        .filter(|s| s.leader == leader.peer && s.term == leader.term)
+    {
         if s.peer == leader.peer {
             witness_peers.push(s.peer);
             continue;
@@ -153,7 +152,7 @@ fn majority<'a>(
         }
     }
     if witness_peers.len() < need {
-        return Err("remaining voters are not caught up");
+        return Err("surviving quorum has not confirmed a common leader and term");
     }
     Ok((leader, witness_peers))
 }
@@ -557,5 +556,60 @@ mod tests {
             m.observe(t + SAMPLE * 9, 2, 8, Failure::FailedReplica),
             (0, 1)
         );
+    }
+
+    #[test]
+    fn five_voter_majority_selects_highest_term_leader_and_ignores_stale_or_lagging_peer() {
+        let mk = |peer: u64, leader: u64, term: u64, committed: u64| Status {
+            group: 2,
+            peer,
+            leader,
+            serving: peer == leader,
+            term,
+            committed,
+            applied: committed,
+            stable: committed,
+            voters: vec![1, 2, 3, 4, 5],
+            ..Default::default()
+        };
+
+        // 1) Node 5 is dead; node 1 is a stale partitioned leader at term 4;
+        //    {2, 3, 4} form the current term-5 quorum led by node 3.
+        let stale_leader = mk(1, 1, 4, 50);
+        let mut current_leader = mk(3, 3, 5, 200);
+        current_leader.last_ack_ms = BTreeMap::from([(2, 100), (4, 150), (5, 5000)]);
+        current_leader.matched = BTreeMap::from([(2, 195), (3, 200), (4, 200), (5, 50)]);
+        let f2 = mk(2, 3, 5, 195);
+        let f4 = mk(4, 3, 5, 200);
+
+        let observed = [&stale_leader, &f2, &current_leader, &f4];
+        let (leader, witnesses) = majority(&observed, 5, 5).unwrap();
+        assert_eq!((leader.peer, leader.term), (3, 5));
+        assert_eq!(witnesses, vec![2, 3, 4]);
+
+        // 2) Same-term lagging peer 1 (matched=10 << committed=200) must not block the 3-node quorum.
+        let lagging_f1 = mk(1, 3, 5, 10);
+        current_leader.last_ack_ms.insert(1, 200);
+        current_leader.matched.insert(1, 10);
+        let observed_lag = [&lagging_f1, &f2, &current_leader, &f4];
+        let (leader2, witnesses2) = majority(&observed_lag, 5, 5).unwrap();
+        assert_eq!(leader2.peer, 3);
+        assert_eq!(witnesses2, vec![2, 3, 4]);
+
+        // 3) Fewer than quorum (only 2 caught-up voters) must still be rejected.
+        let observed_small = [&lagging_f1, &f2, &current_leader];
+        assert!(majority(&observed_small, 5, 5).is_err());
+
+        // 4) 1-voter group never authorizes automatic repair.
+        let solo = Status {
+            group: 2,
+            peer: 1,
+            leader: 1,
+            serving: true,
+            term: 2,
+            voters: vec![1],
+            ..Default::default()
+        };
+        assert!(majority(&[&solo], 1, 1).is_err());
     }
 }
