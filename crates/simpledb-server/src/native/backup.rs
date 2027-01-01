@@ -124,7 +124,7 @@ impl Cluster {
         for g in self.spec.groups().collect::<Vec<_>>() {
             let mut proof = None;
             let mut applied = BTreeMap::new();
-            for id in g.voters {
+            for &id in &g.voters {
                 let info = &infos[&id];
                 let status = info
                     .groups
@@ -132,7 +132,7 @@ impl Cluster {
                     .find(|s| s.group == g.id && s.peer == id && s.fault.is_none())
                     .ok_or_else(not_ready)?;
                 if status.leader == 0
-                    || status.voters.len() != 3
+                    || status.voters.len() != g.voters.len()
                     || !status.outgoing.is_empty()
                     || !g.voters.iter().all(|v| status.voters.contains(v))
                 {

@@ -64,17 +64,6 @@ pub(crate) struct SyncTicket<B: WalBackend = RaftEngineBackend> {
     done: oneshot::Receiver<DbResult<()>>,
     lane: Arc<Lane<B>>,
 }
-impl<B: WalBackend> SyncTicket<B> {
-    /// As with polling a Future to completion, Some consumes the result.
-    pub(crate) fn try_complete(&mut self) -> Option<DbResult<()>> {
-        use oneshot::error::TryRecvError;
-        match self.done.try_recv() {
-            Ok(result) => Some(result.and_then(|()| self.lane.healthy())),
-            Err(TryRecvError::Empty) => None,
-            Err(TryRecvError::Closed) => Some(Err(self.lane.lost_completion())),
-        }
-    }
-}
 impl<B: WalBackend> Future for SyncTicket<B> {
     type Output = DbResult<()>;
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
@@ -187,8 +176,6 @@ pub(super) struct Lane<B: WalBackend> {
     append: Mutex<()>,
     #[cfg(test)]
     panic_sync: AtomicBool,
-    #[cfg(test)]
-    crash_cut: std::sync::OnceLock<(bool, tokio::sync::Notify)>,
 }
 
 impl<B: WalBackend> Default for Lane<B> {
@@ -200,8 +187,6 @@ impl<B: WalBackend> Default for Lane<B> {
             append: Mutex::new(()),
             #[cfg(test)]
             panic_sync: AtomicBool::new(false),
-            #[cfg(test)]
-            crash_cut: std::sync::OnceLock::new(),
         }
     }
 }
@@ -329,36 +314,8 @@ fn drain_lane<B: WalBackend>(lane: &Arc<Lane<B>>) {
 
 impl<B: WalBackend> Journal<B> {
     #[cfg(test)]
-    pub(crate) fn arm_crash_cut(&self, after_apply: bool) -> &tokio::sync::Notify {
-        assert!(
-            self.0
-                .lane
-                .crash_cut
-                .set((after_apply, Default::default()))
-                .is_ok()
-        );
-        &self.0.lane.crash_cut.get().unwrap().1
-    }
-    // Only armed inside a child that the test parent kills at the selected boundary.
-    #[cfg(test)]
-    pub(crate) fn crash_cut(&self, after_apply: bool) {
-        if let Some((cut, reached)) = self.0.lane.crash_cut.get()
-            && *cut == after_apply
-        {
-            reached.notify_one();
-            loop {
-                std::thread::park();
-            }
-        }
-    }
-    #[cfg(test)]
     pub(crate) fn pending_flushes(&self) -> usize {
         self.0.lane.state.lock().queue.len()
-    }
-    #[cfg(test)]
-    pub(crate) fn flush_idle(&self) -> bool {
-        let s = self.0.lane.state.lock();
-        !s.draining && s.queue.is_empty()
     }
     #[cfg(test)]
     pub(crate) fn pause_flush(&self) {
@@ -623,10 +580,6 @@ impl<B: WalBackend> Journal<B> {
                     s.draining = false;
                 }
             }
-            #[cfg(test)]
-            if result.is_ok() {
-                self.crash_cut(false);
-            }
             let flush = work
                 .iter()
                 .any(|w| w.trace.is_some())
@@ -685,7 +638,7 @@ mod tests {
         let first = disk.submit_ready(batch, None).unwrap();
         j.resume_flush();
         first.await.unwrap();
-        disk.finish_hs(1, hs.clone()).unwrap();
+        disk.finish_hs(hs.clone()).unwrap();
 
         let commit = HardState {
             commit: 1,
@@ -694,17 +647,13 @@ mod tests {
         let mut batch = RaftEngineBatch::default();
         batch.put_hard_state(id, HS, &commit).unwrap();
         j.pause_flush();
-        let mut ticket = disk.submit_ready(batch, None).unwrap();
+        let ticket = disk.submit_ready(batch, None).unwrap();
         assert_eq!(j.pending_flushes(), 1);
-        disk.stage_hs(2, commit.clone()).unwrap();
-        assert_eq!(disk.initial_state().unwrap().hard_state, commit);
         assert_eq!(disk.durable_hs(), &hs);
         assert_eq!(j.0.backend.get_hard_state(id, HS).unwrap(), Some(hs));
-        assert!(ticket.try_complete().is_none());
         j.resume_flush();
         ticket.await.unwrap();
-        assert!(disk.finish_hs(3, commit.clone()).is_err());
-        disk.finish_hs(2, commit.clone()).unwrap();
+        disk.finish_hs(commit.clone()).unwrap();
         assert_eq!(disk.durable_hs(), &commit);
 
         // LightReady may advance commit in memory before checkpointing.
@@ -755,11 +704,11 @@ mod tests {
             j.submit(batch, None, None)
         };
         j.pause_flush();
-        let mut lost = submit(2).unwrap();
-        let mut waiting = submit(3).unwrap();
+        let lost = submit(2).unwrap();
+        let waiting = submit(3).unwrap();
         drop(j.0.lane.state.lock().queue.pop_front().unwrap());
-        assert!(lost.try_complete().unwrap().is_err());
-        assert!(waiting.try_complete().unwrap().is_err());
+        assert!(lost.await.is_err());
+        assert!(waiting.await.is_err());
         assert!(submit(4).is_err());
         assert_eq!(j.sync_stats().failures, 1);
     }

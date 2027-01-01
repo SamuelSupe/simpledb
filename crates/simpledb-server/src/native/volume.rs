@@ -145,15 +145,11 @@ impl Volume {
         if data.len() < 32 || Sha256::digest(&data[32..])[..] != data[..32] {
             return Err(bad("damaged membership hint"));
         }
-        let d: simpledb_catalog::native::Directory = {
-            use bincode::Options as _;
-            bincode::options()
-                .with_fixint_encoding()
-                .allow_trailing_bytes()
-                .with_limit(crate::internal_dist::MAX_DIST_RPC_BYTES)
-                .deserialize(&data[32..])
-                .map_err(bad)?
-        };
+        let d = simpledb_catalog::native::decode_directory(
+            &data[32..],
+            crate::internal_dist::MAX_DIST_RPC_BYTES,
+        )
+        .map_err(bad)?;
         d.validate(spec)?;
         Ok(Some(d))
     }

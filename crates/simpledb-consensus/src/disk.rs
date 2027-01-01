@@ -210,7 +210,7 @@ impl<B: WalBackend> Journal<B> {
             || at.term == 0
             || image.is_empty()
             || image.len() > 60 << 20
-            || cs.voters.len() != 3
+            || cs.voters.len() != next.group.voters.len()
             || cs.voters.contains(&next.peer)
             || cs.voters_outgoing.contains(&next.peer)
             || self.binding(id)?.as_ref() != old
@@ -244,17 +244,44 @@ impl<B: WalBackend> Journal<B> {
 
     pub fn binding(&self, id: u64) -> DbResult<Option<Replica>> {
         use bincode::Options as _;
+        #[derive(serde::Deserialize)]
+        struct LegacyGroup {
+            id: u64,
+            uuid: uuid::Uuid,
+            name: String,
+            voters: [u64; 3],
+        }
+        #[derive(serde::Deserialize)]
+        struct LegacyReplica {
+            identity: simpledb_common::native::Identity,
+            group: LegacyGroup,
+            peer: u64,
+            learner: bool,
+        }
         self.healthy()?;
         self.0
             .backend
             .get_kv(id, BIND)?
             .map(|b| {
-                bincode::DefaultOptions::new()
+                let opts = bincode::DefaultOptions::new()
                     .with_fixint_encoding()
                     .reject_trailing_bytes()
-                    .with_limit(b.len() as u64)
-                    .deserialize(&b)
-                    .map_err(fault)
+                    .with_limit(b.len() as u64);
+                opts.deserialize::<Replica>(&b).or_else(|_| {
+                    opts.deserialize::<LegacyReplica>(&b)
+                        .map(|r| Replica {
+                            identity: r.identity,
+                            group: simpledb_common::native::Group {
+                                id: r.group.id,
+                                uuid: r.group.uuid,
+                                name: r.group.name,
+                                voters: r.group.voters.to_vec(),
+                            },
+                            peer: r.peer,
+                            learner: r.learner,
+                        })
+                        .map_err(fault)
+                })
             })
             .transpose()
     }
@@ -292,12 +319,11 @@ impl<B: WalBackend> Journal<B> {
             base_term: md.term,
             lease: Arc::new(lease),
             durable_hs: self.0.backend.get_hard_state(id, HS)?.unwrap_or_default(),
-            pending_hs: None,
             dirty_commit: None,
             entry_cache: Mutex::new(EntryCache::default()),
             snap_cache: Arc::new(Mutex::new(SnapCache::Empty)),
         };
-        let hard = disk.durable_hs();
+        let hard = &disk.durable_hs;
         let last = disk.last_index().map_err(fault)?;
         if hard.commit < disk.base
             || hard.commit > last
@@ -420,8 +446,6 @@ pub(crate) struct Disk<B: WalBackend = RaftEngineBackend> {
     pub base: u64,
     base_term: u64,
     durable_hs: HardState,
-    // Only the owning RawNode may see an update before the sync completes.
-    pending_hs: Option<(u64, HardState)>,
     // Volatile commit-only HardState deferred until next must_sync write, checkpoint, or shutdown.
     dirty_commit: Option<HardState>,
     // Bounded in-memory ring of recently persisted Raft entries so steady-state leader
@@ -440,11 +464,9 @@ impl<B: WalBackend> Disk<B> {
         batch: B::Batch,
         trace: Option<(u64, u64)>,
     ) -> DbResult<SyncTicket<B>> {
-        if self.pending_hs.is_some() {
-            return Err(fault("another HardState is pending"));
-        }
         self.journal.submit(batch, trace, Some(self.lease.clone()))
     }
+    #[cfg(test)]
     pub(crate) fn durable_hs(&self) -> &HardState {
         &self.durable_hs
     }
@@ -467,34 +489,10 @@ impl<B: WalBackend> Disk<B> {
         b.put_hard_state(self.id(), HS, &hs)?;
         Ok(Some(b))
     }
-    /// Expose only commit progress over already stable entries to Raft.
-    pub(crate) fn stage_hs(&mut self, number: u64, hs: HardState) -> DbResult<()> {
+    /// Called after a Ready sync ticket completes.
+    pub(crate) fn finish_hs(&mut self, hs: HardState) -> DbResult<()> {
         self.journal.healthy()?;
-        if number == 0
-            || self.pending_hs.is_some()
-            || hs.term != self.durable_hs.term
-            || hs.vote != self.durable_hs.vote
-            || hs.commit <= self.durable_hs.commit
-            || hs.commit > self.last_index().map_err(fault)?
-        {
-            return Err(fault("invalid commit-only HardState"));
-        }
-        self.pending_hs = Some((number, hs));
-        Ok(())
-    }
-    /// Called after the original Ready's ticket succeeds, including on the
-    /// synchronous path where Raft has not yet seen the new HardState.
-    pub(crate) fn finish_hs(&mut self, number: u64, hs: HardState) -> DbResult<()> {
-        self.journal.healthy()?;
-        if self
-            .pending_hs
-            .as_ref()
-            .is_some_and(|(n, h)| *n != number || *h != hs)
-        {
-            return Err(fault("HardState completion does not match staged Ready"));
-        }
         self.durable_hs = hs;
-        self.pending_hs = None;
         self.dirty_commit = None;
         Ok(())
     }
@@ -594,10 +592,7 @@ impl<B: WalBackend> Disk<B> {
 impl<B: WalBackend> Storage for Disk<B> {
     fn initial_state(&self) -> raft::Result<RaftState> {
         self.journal.healthy().map_err(other)?;
-        let hs = self
-            .pending_hs
-            .as_ref()
-            .map_or(&self.durable_hs, |(_, hs)| hs);
+        let hs = &self.durable_hs;
         let cs = if self.base > 0 {
             self.load_snapshot_sync()?.get_metadata().get_conf_state().clone()
         } else {
@@ -824,7 +819,7 @@ mod isolation_tests {
             id: 42,
             uuid: uuid::Uuid::from_bytes([7u8; 16]),
             name: "g42".into(),
-            voters: [1, 2, 3],
+            voters: vec![1, 2, 3],
         };
         let identity = simpledb_common::native::Identity {
             cluster_uuid: uuid::Uuid::from_bytes([1u8; 16]),
@@ -844,7 +839,6 @@ mod isolation_tests {
             base: 0,
             base_term: 0,
             durable_hs: HardState::default(),
-            pending_hs: None,
             dirty_commit: None,
             entry_cache: Mutex::new(EntryCache::default()),
             snap_cache: Arc::new(Mutex::new(SnapCache::Empty)),
@@ -896,5 +890,50 @@ mod isolation_tests {
         let lane = Arc::new(ReadLane::default());
         lane.close();
         assert!(lane.run(Box::new(|| {})).is_err());
+    }
+
+    #[test]
+    fn binding_decodes_legacy_fixed_three_voter_replica() {
+        #[derive(serde::Serialize)]
+        struct LegacyGroup {
+            id: u64,
+            uuid: uuid::Uuid,
+            name: String,
+            voters: [u64; 3],
+        }
+        #[derive(serde::Serialize)]
+        struct LegacyReplica {
+            identity: simpledb_common::native::Identity,
+            group: LegacyGroup,
+            peer: u64,
+            learner: bool,
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Journal::open(dir.path()).unwrap();
+        let id = uuid::Uuid::new_v4();
+        let group_uuid = uuid::Uuid::new_v4();
+        let legacy = LegacyReplica {
+            identity: simpledb_common::native::Identity {
+                cluster_uuid: id,
+                generation: 1,
+            },
+            group: LegacyGroup {
+                id: 2,
+                uuid: group_uuid,
+                name: "ls-0".into(),
+                voters: [1, 2, 3],
+            },
+            peer: 2,
+            learner: false,
+        };
+        let mut batch = RaftEngineBatch::default();
+        batch
+            .put_kv(2, BIND.to_vec(), bincode::serialize(&legacy).unwrap())
+            .unwrap();
+        journal.write(batch).unwrap();
+        let loaded = journal.binding(2).unwrap().unwrap();
+        assert_eq!(loaded.peer, 2);
+        assert_eq!(loaded.group.uuid, group_uuid);
+        assert_eq!(loaded.group.voters, vec![1, 2, 3]);
     }
 }

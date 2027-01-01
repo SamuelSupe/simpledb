@@ -85,7 +85,7 @@ fn cause(info: Option<&Info>, group: u64, peer: u64) -> Option<Failure> {
 pub(super) fn exact(s: &Status, peers: &BTreeMap<u64, u64>) -> bool {
     s.fault.is_none()
         && s.leader != 0
-        && s.voters.len() == 3
+        && s.voters.len() == peers.len()
         && s.outgoing.is_empty()
         && s.learners.is_empty()
         && s.voters.iter().all(|peer| peers.contains_key(peer))
@@ -108,38 +108,54 @@ pub(super) fn voters<'a>(
         })
         .collect()
 }
-fn majority<'a>(observed: &[&'a Status], lost: u64) -> Result<&'a Status, &'static str> {
+fn majority<'a>(
+    observed: &[&'a Status],
+    lost: u64,
+    target_voters: usize,
+) -> Result<(&'a Status, Vec<u64>), &'static str> {
+    if target_voters < 3 {
+        return Err("automatic repair requires at least three voters");
+    }
+    let need = simpledb_common::native::quorum(target_voters);
     let leader = observed
         .iter()
         .copied()
         .find(|s| s.is_leader())
         .ok_or("waiting for elected leader and majority")?;
     if leader.peer == lost
-        || observed.len() != 2
+        || observed.iter().any(|s| s.peer == lost)
+        || observed.len() < need
         || observed
             .iter()
             .any(|s| s.leader != leader.peer || s.term != leader.term)
     {
-        return Err("two survivors have not confirmed a common leader and term");
+        return Err("surviving quorum has not confirmed a common leader and term");
     }
     if leader.last_ack_ms.get(&lost).is_some_and(|age| *age < 1500) {
         return Err("Raft replies still observed");
     }
+    let mut witness_peers = Vec::with_capacity(observed.len());
     for s in observed {
-        if s.peer != leader.peer
-            && (leader
-                .last_ack_ms
+        if s.peer == leader.peer {
+            witness_peers.push(s.peer);
+            continue;
+        }
+        if leader
+            .last_ack_ms
+            .get(&s.peer)
+            .is_some_and(|age| *age <= 1500)
+            && leader
+                .matched
                 .get(&s.peer)
-                .is_none_or(|age| *age > 1500)
-                || leader
-                    .matched
-                    .get(&s.peer)
-                    .is_none_or(|i| i.saturating_add(128) < leader.committed))
+                .is_some_and(|i| i.saturating_add(128) >= leader.committed)
         {
-            return Err("remaining voter is not caught up");
+            witness_peers.push(s.peer);
         }
     }
-    Ok(leader)
+    if witness_peers.len() < need {
+        return Err("remaining voters are not caught up");
+    }
+    Ok((leader, witness_peers))
 }
 pub(super) fn resources(nodes: &BTreeMap<u64, Info>, d: &Directory) -> Resources {
     let mut r = Resources::default();
@@ -360,8 +376,15 @@ impl Cluster {
         let mut missing = BTreeSet::new();
         let mut plans = vec![];
         for (&group, p) in &d.placements {
-            if model::zones(self.spec.placement, &d.nodes, &p.peers, group == META)
-                .is_ok_and(|n| n < 3)
+            let min_zones = self.spec.voters.min(3);
+            if model::zones(
+                self.spec.placement,
+                self.spec.voters,
+                &d.nodes,
+                &p.peers,
+                group == META,
+            )
+            .is_ok_and(|n| n < min_zones)
             {
                 health.zone_degraded.push(group)
             }
@@ -383,7 +406,7 @@ impl Cluster {
                 let (elapsed_ms, observations) = monitor.observe(now, group, peer, failure);
                 let elapsed_ms = elapsed_ms.min(ack_age.unwrap_or(u64::MAX));
                 missing.insert((group, peer));
-                let reason = match majority(&observed, peer) {
+                let reason = match majority(&observed, peer, p.peers.len()) {
                     Err(e) => e,
                     Ok(_) if d.fleet.current.is_some() => "placement in progress",
                     Ok(_) if d.fleet.control.paused.contains(&model::Automation::Repair) => {
@@ -395,10 +418,10 @@ impl Cluster {
                     {
                         "within failure grace"
                     }
-                    Ok(leader) => {
-                        let witnesses = observed
-                            .iter()
-                            .map(|s| p.peers[&s.peer])
+                    Ok((leader, witness_peers)) => {
+                        let witnesses = witness_peers
+                            .into_iter()
+                            .map(|wp| p.peers[&wp])
                             .collect::<Vec<_>>();
                         plans.push((
                             health.degraded.len(),
@@ -409,7 +432,7 @@ impl Cluster {
                                 meta_term: monitor.term,
                                 term: leader.term,
                                 leader: leader.peer,
-                                witnesses: [witnesses[0], witnesses[1]],
+                                witnesses,
                                 cause: failure,
                                 observations,
                                 elapsed_ms,

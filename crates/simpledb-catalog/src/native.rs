@@ -51,10 +51,11 @@ impl Directory {
             placements: spec
                 .groups()
                 .map(|group| {
+                    let peers = group.voters.iter().copied().map(|p| (p, p)).collect();
                     (
                         group.id,
                         Placement {
-                            peers: group.voters.into_iter().map(|p| (p, p)).collect(),
+                            peers,
                             group,
                             epoch: 1,
                         },
@@ -78,8 +79,14 @@ impl Directory {
                 self.placements.get(&g.id).is_some_and(|p| {
                     p.group == g
                         && p.epoch != 0
-                        && membership::zones(spec.placement, &self.nodes, &p.peers, g.id == META)
-                            .is_ok()
+                        && membership::zones(
+                            spec.placement,
+                            spec.voters,
+                            &self.nodes,
+                            &p.peers,
+                            g.id == META,
+                        )
+                        .is_ok()
                 })
             })
         {
@@ -178,6 +185,379 @@ pub struct MetaLeaseSnapshot {
     pub round: u64,
     pub sealing: bool,
     pub retiring: bool,
+}
+
+/// Backward-compatible bincode decoding for persisted `Directory`, `Image`, and `MetaCommand`
+/// records written before variable voter counts (`Group.voters: [u64; 3]`, `Repair.witnesses: [u64; 2]`).
+mod legacy_v1 {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    #[derive(Deserialize)]
+    struct LegacyGroup {
+        id: u64,
+        uuid: Uuid,
+        name: String,
+        voters: [u64; 3],
+    }
+    impl From<LegacyGroup> for Group {
+        fn from(g: LegacyGroup) -> Self {
+            Self {
+                id: g.id,
+                uuid: g.uuid,
+                name: g.name,
+                voters: g.voters.to_vec(),
+            }
+        }
+    }
+
+    #[derive(Deserialize)]
+    struct LegacyPlacement {
+        group: LegacyGroup,
+        epoch: u64,
+        peers: BTreeMap<u64, u64>,
+    }
+    impl From<LegacyPlacement> for Placement {
+        fn from(p: LegacyPlacement) -> Self {
+            Self {
+                group: p.group.into(),
+                epoch: p.epoch,
+                peers: p.peers,
+            }
+        }
+    }
+
+    #[derive(Deserialize)]
+    pub(super) struct LegacyRepair {
+        group: u64,
+        peer: u64,
+        source: u64,
+        witnesses: [u64; 2],
+        term: u64,
+        leader: u64,
+        meta_term: u64,
+        elapsed_ms: u64,
+        observations: u64,
+        cause: membership::Failure,
+    }
+    impl From<LegacyRepair> for membership::Repair {
+        fn from(r: LegacyRepair) -> Self {
+            Self {
+                group: r.group,
+                peer: r.peer,
+                source: r.source,
+                witnesses: r.witnesses.to_vec(),
+                term: r.term,
+                leader: r.leader,
+                meta_term: r.meta_term,
+                elapsed_ms: r.elapsed_ms,
+                observations: r.observations,
+                cause: r.cause,
+            }
+        }
+    }
+
+    #[derive(Deserialize)]
+    pub(super) enum LegacyIntent {
+        Join(Node),
+        Drain(u64),
+        Maintain(membership::Maintenance),
+        Repair(LegacyRepair),
+        Balance(membership::Balance),
+    }
+    impl From<LegacyIntent> for membership::Intent {
+        fn from(i: LegacyIntent) -> Self {
+            match i {
+                LegacyIntent::Join(n) => Self::Join(n),
+                LegacyIntent::Drain(id) => Self::Drain(id),
+                LegacyIntent::Maintain(m) => Self::Maintain(m),
+                LegacyIntent::Repair(r) => Self::Repair(r.into()),
+                LegacyIntent::Balance(b) => Self::Balance(b),
+            }
+        }
+    }
+
+    #[derive(Deserialize)]
+    pub(super) struct LegacyRequest {
+        job: Uuid,
+        expected: u64,
+        intent: LegacyIntent,
+    }
+    impl From<LegacyRequest> for membership::Request {
+        fn from(r: LegacyRequest) -> Self {
+            Self {
+                job: r.job,
+                expected: r.expected,
+                intent: r.intent.into(),
+            }
+        }
+    }
+
+    #[derive(Deserialize)]
+    struct LegacyJob {
+        request: LegacyRequest,
+        accepted: Position,
+        phase: membership::Phase,
+        changes: Vec<membership::Move>,
+        completed: Vec<Position>,
+        reserved: BTreeMap<u64, u64>,
+        cancel: bool,
+        unavailable: Option<u64>,
+        stop: Option<membership::Stop>,
+        window: Option<Box<membership::Window>>,
+        election: Option<membership::Election>,
+        finished: Option<Position>,
+    }
+    impl From<LegacyJob> for membership::Job {
+        fn from(j: LegacyJob) -> Self {
+            Self {
+                request: j.request.into(),
+                accepted: j.accepted,
+                phase: j.phase,
+                changes: j.changes,
+                completed: j.completed,
+                reserved: j.reserved,
+                cancel: j.cancel,
+                unavailable: j.unavailable,
+                stop: j.stop,
+                window: j.window,
+                election: j.election,
+                finished: j.finished,
+            }
+        }
+    }
+
+    #[derive(Deserialize)]
+    struct LegacyFleet {
+        revision: u64,
+        repairs: u64,
+        control: membership::Control,
+        last_repair: Option<Uuid>,
+        failed_stores: BTreeSet<Uuid>,
+        next_peer: u64,
+        current: Option<LegacyJob>,
+        retired: BTreeMap<u64, membership::Stop>,
+        invalid_peers: BTreeSet<(u64, u64)>,
+    }
+    impl From<LegacyFleet> for membership::Fleet {
+        fn from(f: LegacyFleet) -> Self {
+            Self {
+                revision: f.revision,
+                repairs: f.repairs,
+                control: f.control,
+                last_repair: f.last_repair,
+                failed_stores: f.failed_stores,
+                next_peer: f.next_peer,
+                current: f.current.map(Into::into),
+                retired: f.retired,
+                invalid_peers: f.invalid_peers,
+            }
+        }
+    }
+
+    #[derive(Deserialize)]
+    pub(super) struct LegacyDirectory {
+        identity: Identity,
+        bootstrap_id: Uuid,
+        digest: [u8; 32],
+        initialized: Position,
+        mode: Mode,
+        default_cell: String,
+        nodes: BTreeMap<u64, Node>,
+        fleet: LegacyFleet,
+        placements: BTreeMap<u64, LegacyPlacement>,
+        version: u64,
+    }
+    impl From<LegacyDirectory> for Directory {
+        fn from(d: LegacyDirectory) -> Self {
+            Self {
+                identity: d.identity,
+                bootstrap_id: d.bootstrap_id,
+                digest: d.digest,
+                initialized: d.initialized,
+                mode: d.mode,
+                default_cell: d.default_cell,
+                nodes: d.nodes,
+                fleet: d.fleet.into(),
+                placements: d
+                    .placements
+                    .into_iter()
+                    .map(|(k, v)| (k, v.into()))
+                    .collect(),
+                version: d.version,
+            }
+        }
+    }
+
+    #[derive(Deserialize)]
+    pub(super) struct LegacyV1Image {
+        history: BTreeMap<Uuid, LegacyJob>,
+        layout: LegacyDirectory,
+        recovery: Recovery,
+        objects: Objects,
+        admission: admission::Admission,
+        buckets: Vec<u64>,
+    }
+    impl From<LegacyV1Image> for Image {
+        fn from(l: LegacyV1Image) -> Self {
+            Self {
+                history: l.history.into_iter().map(|(k, v)| (k, v.into())).collect(),
+                layout: l.layout.into(),
+                recovery: l.recovery,
+                objects: l.objects,
+                admission: l.admission,
+                buckets: l.buckets,
+            }
+        }
+    }
+
+    #[derive(Deserialize)]
+    pub(super) struct LegacyV0Image {
+        history: BTreeMap<Uuid, LegacyJob>,
+        layout: LegacyDirectory,
+        recovery: Recovery,
+        objects: Objects,
+        admission: admission::LegacyAdmission,
+        buckets: Vec<u64>,
+    }
+    impl From<LegacyV0Image> for Image {
+        fn from(l: LegacyV0Image) -> Self {
+            Self {
+                history: l.history.into_iter().map(|(k, v)| (k, v.into())).collect(),
+                layout: l.layout.into(),
+                recovery: l.recovery,
+                objects: l.objects,
+                admission: l.admission.into(),
+                buckets: l.buckets,
+            }
+        }
+    }
+
+    #[derive(Deserialize)]
+    pub(super) enum LegacyScheduleCommand {
+        Submit(LegacyRequest, membership::Resources),
+        Advance {
+            job: Uuid,
+            revision: u64,
+            evidence: membership::Evidence,
+            observed_ms: u64,
+        },
+        Unavailable {
+            job: Uuid,
+            revision: u64,
+            peer: u64,
+            term: u64,
+            observations: u64,
+            elapsed_ms: u64,
+            cause: membership::Failure,
+        },
+        Cancel {
+            job: Uuid,
+            revision: u64,
+        },
+    }
+    impl From<LegacyScheduleCommand> for membership::Command {
+        fn from(c: LegacyScheduleCommand) -> Self {
+            match c {
+                LegacyScheduleCommand::Submit(req, r) => Self::Submit(req.into(), r),
+                LegacyScheduleCommand::Advance {
+                    job,
+                    revision,
+                    evidence,
+                    observed_ms,
+                } => Self::Advance {
+                    job,
+                    revision,
+                    evidence,
+                    observed_ms,
+                },
+                LegacyScheduleCommand::Unavailable {
+                    job,
+                    revision,
+                    peer,
+                    term,
+                    observations,
+                    elapsed_ms,
+                    cause,
+                } => Self::Unavailable {
+                    job,
+                    revision,
+                    peer,
+                    term,
+                    observations,
+                    elapsed_ms,
+                    cause,
+                },
+                LegacyScheduleCommand::Cancel { job, revision } => Self::Cancel { job, revision },
+            }
+        }
+    }
+
+    #[derive(Deserialize)]
+    pub(super) enum LegacyMetaCommand {
+        Bootstrap {
+            id: Uuid,
+            digest: [u8; 32],
+            lineage: Uuid,
+        },
+        Schedule(Box<LegacyScheduleCommand>),
+        SetAutomation(membership::Switch),
+        Recovery(RecoveryOp),
+        Close {
+            term: u64,
+            round: u64,
+            ts: u64,
+            retirement: Option<Uuid>,
+        },
+        Admission(admission::Command),
+        Object(ObjectAction),
+    }
+    impl From<LegacyMetaCommand> for MetaCommand {
+        fn from(c: LegacyMetaCommand) -> Self {
+            match c {
+                LegacyMetaCommand::Bootstrap {
+                    id,
+                    digest,
+                    lineage,
+                } => Self::Bootstrap {
+                    id,
+                    digest,
+                    lineage,
+                },
+                LegacyMetaCommand::Schedule(cmd) => Self::Schedule(Box::new((*cmd).into())),
+                LegacyMetaCommand::SetAutomation(op) => Self::SetAutomation(op),
+                LegacyMetaCommand::Recovery(op) => Self::Recovery(op),
+                LegacyMetaCommand::Close {
+                    term,
+                    round,
+                    ts,
+                    retirement,
+                } => Self::Close {
+                    term,
+                    round,
+                    ts,
+                    retirement,
+                },
+                LegacyMetaCommand::Admission(cmd) => Self::Admission(cmd),
+                LegacyMetaCommand::Object(op) => Self::Object(op),
+            }
+        }
+    }
+}
+
+/// Decode a persisted bincode `Directory`, supporting both variable-voter and legacy 3-voter images.
+pub fn decode_directory(bytes: &[u8], limit: u64) -> DbResult<Directory> {
+    use bincode::Options as _;
+    let opts = bincode::options()
+        .with_fixint_encoding()
+        .allow_trailing_bytes()
+        .with_limit(limit);
+    opts.deserialize::<Directory>(bytes)
+        .or_else(|_| {
+            opts.deserialize::<legacy_v1::LegacyDirectory>(bytes)
+                .map(Directory::from)
+        })
+        .map_err(bad)
 }
 
 #[derive(Deserialize)]
@@ -578,7 +958,11 @@ impl StateMachine for MetaMachine {
         if !self.valid_position(at) {
             return Err(bad("wrong Meta group"));
         }
-        let cmd = bincode::deserialize(command).map_err(bad)?;
+        let cmd: MetaCommand = bincode::deserialize(command)
+            .or_else(|_| {
+                bincode::deserialize::<legacy_v1::LegacyMetaCommand>(command).map(MetaCommand::from)
+            })
+            .map_err(bad)?;
         let out = bincode::serialize(&self.execute(at, cmd)).map_err(bad)?;
         self.last_applied_index
             .fetch_max(at.index, std::sync::atomic::Ordering::AcqRel);
@@ -659,14 +1043,21 @@ impl MetaMachine {
         let opts = bincode::options()
             .with_fixint_encoding()
             .reject_trailing_bytes();
-        let (pos, image): (Position, Option<Image>) = match opts.deserialize(bytes) {
-            Ok(decoded) => decoded,
-            Err(_) => {
-                let (legacy_pos, legacy_image): (Position, Option<LegacyImage>) =
-                    opts.deserialize(bytes).map_err(bad)?;
-                (legacy_pos, legacy_image.map(Image::from))
-            }
-        };
+        let (pos, image): (Position, Option<Image>) = opts
+            .deserialize(bytes)
+            .or_else(|_| {
+                opts.deserialize::<(Position, Option<LegacyImage>)>(bytes)
+                    .map(|(p, i)| (p, i.map(Image::from)))
+            })
+            .or_else(|_| {
+                opts.deserialize::<(Position, Option<legacy_v1::LegacyV1Image>)>(bytes)
+                    .map(|(p, i)| (p, i.map(Image::from)))
+            })
+            .or_else(|_| {
+                opts.deserialize::<(Position, Option<legacy_v1::LegacyV0Image>)>(bytes)
+                    .map(|(p, i)| (p, i.map(Image::from)))
+            })
+            .map_err(bad)?;
         let image = image.ok_or_else(|| bad("empty meta checkpoint"))?;
         image.layout.validate(&self.spec)?;
         if image.buckets.len() != 4096
@@ -908,5 +1299,209 @@ mod tests {
             *machine.security_updates().borrow(),
             (admission::INITIAL_SECURITY_EPOCH, 9)
         );
+    }
+
+    #[tokio::test]
+    async fn restore_and_decode_directory_accept_legacy_fixed_three_voter_bincode() {
+        use std::collections::BTreeSet;
+        #[derive(Serialize)]
+        struct LegacyGroupOut {
+            id: u64,
+            uuid: Uuid,
+            name: String,
+            voters: [u64; 3],
+        }
+        #[derive(Serialize)]
+        struct LegacyPlacementOut {
+            group: LegacyGroupOut,
+            epoch: u64,
+            peers: BTreeMap<u64, u64>,
+        }
+        #[derive(Serialize)]
+        struct LegacyRepairOut {
+            group: u64,
+            peer: u64,
+            source: u64,
+            witnesses: [u64; 2],
+            term: u64,
+            leader: u64,
+            meta_term: u64,
+            elapsed_ms: u64,
+            observations: u64,
+            cause: membership::Failure,
+        }
+        #[derive(Serialize)]
+        #[allow(dead_code)]
+        enum LegacyIntentOut {
+            Join(Node),
+            Drain(u64),
+            Maintain(membership::Maintenance),
+            Repair(LegacyRepairOut),
+            Balance(membership::Balance),
+        }
+        #[derive(Serialize)]
+        struct LegacyRequestOut {
+            job: Uuid,
+            expected: u64,
+            intent: LegacyIntentOut,
+        }
+        #[derive(Serialize)]
+        struct LegacyJobOut {
+            request: LegacyRequestOut,
+            accepted: Position,
+            phase: membership::Phase,
+            changes: Vec<membership::Move>,
+            completed: Vec<Position>,
+            reserved: BTreeMap<u64, u64>,
+            cancel: bool,
+            unavailable: Option<u64>,
+            stop: Option<membership::Stop>,
+            window: Option<Box<membership::Window>>,
+            election: Option<membership::Election>,
+            finished: Option<Position>,
+        }
+        #[derive(Serialize)]
+        struct LegacyFleetOut {
+            revision: u64,
+            repairs: u64,
+            control: membership::Control,
+            last_repair: Option<Uuid>,
+            failed_stores: BTreeSet<Uuid>,
+            next_peer: u64,
+            current: Option<LegacyJobOut>,
+            retired: BTreeMap<u64, membership::Stop>,
+            invalid_peers: BTreeSet<(u64, u64)>,
+        }
+        #[derive(Serialize)]
+        struct LegacyDirectoryOut {
+            identity: Identity,
+            bootstrap_id: Uuid,
+            digest: [u8; 32],
+            initialized: Position,
+            mode: Mode,
+            default_cell: String,
+            nodes: BTreeMap<u64, Node>,
+            fleet: LegacyFleetOut,
+            placements: BTreeMap<u64, LegacyPlacementOut>,
+            version: u64,
+        }
+        #[derive(Serialize)]
+        struct LegacyV1ImageOut {
+            history: BTreeMap<Uuid, LegacyJobOut>,
+            layout: LegacyDirectoryOut,
+            recovery: Recovery,
+            objects: Objects,
+            admission: admission::Admission,
+            buckets: Vec<u64>,
+        }
+
+        let spec = Arc::new(
+            ClusterSpec::parse(include_bytes!(
+                "../../../deploy/native/cluster.example.json"
+            ))
+            .unwrap(),
+        );
+        let at = Position {
+            group: spec.groups().next().unwrap().uuid,
+            term: 1,
+            index: 4,
+        };
+        let dir = Directory::initial(&spec, at);
+        let job_id = Uuid::new_v4();
+        let legacy_job = LegacyJobOut {
+            request: LegacyRequestOut {
+                job: job_id,
+                expected: 1,
+                intent: LegacyIntentOut::Repair(LegacyRepairOut {
+                    group: META,
+                    peer: 3,
+                    source: 3,
+                    witnesses: [1, 2],
+                    term: 1,
+                    leader: 1,
+                    meta_term: 1,
+                    elapsed_ms: 60_000,
+                    observations: 3,
+                    cause: membership::Failure::Offline,
+                }),
+            },
+            accepted: at,
+            phase: membership::Phase::Completed,
+            changes: vec![],
+            completed: vec![],
+            reserved: Default::default(),
+            cancel: false,
+            unavailable: None,
+            stop: None,
+            window: None,
+            election: None,
+            finished: Some(at),
+        };
+        let legacy_dir = LegacyDirectoryOut {
+            identity: dir.identity,
+            bootstrap_id: dir.bootstrap_id,
+            digest: dir.digest,
+            initialized: dir.initialized,
+            mode: dir.mode,
+            default_cell: dir.default_cell.clone(),
+            nodes: dir.nodes.clone(),
+            fleet: LegacyFleetOut {
+                revision: dir.fleet.revision,
+                repairs: 1,
+                control: dir.fleet.control.clone(),
+                last_repair: Some(job_id),
+                failed_stores: Default::default(),
+                next_peer: dir.fleet.next_peer,
+                current: None,
+                retired: Default::default(),
+                invalid_peers: Default::default(),
+            },
+            placements: dir
+                .placements
+                .iter()
+                .map(|(&k, p)| {
+                    (
+                        k,
+                        LegacyPlacementOut {
+                            group: LegacyGroupOut {
+                                id: p.group.id,
+                                uuid: p.group.uuid,
+                                name: p.group.name.clone(),
+                                voters: p.group.voters.clone().try_into().unwrap(),
+                            },
+                            epoch: p.epoch,
+                            peers: p.peers.clone(),
+                        },
+                    )
+                })
+                .collect(),
+            version: dir.version,
+        };
+        let legacy_dir_bytes = bincode::serialize(&legacy_dir).unwrap();
+        let decoded_dir = decode_directory(&legacy_dir_bytes, 64 << 20).unwrap();
+        decoded_dir.validate(&spec).unwrap();
+        assert_eq!(decoded_dir.placements[&META].group.voters, vec![1, 2, 3]);
+
+        let legacy_img = LegacyV1ImageOut {
+            history: BTreeMap::from([(job_id, legacy_job)]),
+            layout: legacy_dir,
+            recovery: Recovery::new(&spec, Uuid::new_v4()),
+            objects: Objects::default(),
+            admission: Default::default(),
+            buckets: (0..4096)
+                .map(|b| 2 + (b % spec.streams.len()) as u64)
+                .collect(),
+        };
+        let legacy_snap = bincode::serialize(&(at, Some(legacy_img))).unwrap();
+        let machine = MetaMachine::new(spec);
+        machine.restore(at, &legacy_snap).await.unwrap();
+        let MetaReply::Job(Some(restored_job)) = machine.query(&MetaQuery::Job(job_id)).unwrap()
+        else {
+            panic!("expected restored historical repair job");
+        };
+        let membership::Intent::Repair(rep) = restored_job.request.intent else {
+            panic!("expected Repair intent");
+        };
+        assert_eq!(rep.witnesses, vec![1, 2]);
     }
 }

@@ -31,7 +31,7 @@ pub(super) fn initial_leaders(spec: &ClusterSpec) -> BTreeMap<u64, u64> {
                 .voters
                 .into_iter()
                 .min_by_key(|id| counts.get(id).copied().unwrap_or(0))
-                .expect("three voters");
+                .expect("non-empty voters");
             *counts.entry(first).or_default() += 1;
             (g.id, first)
         })
@@ -197,7 +197,6 @@ impl Cluster {
         let settings = replica_settings(
             self.baseline,
             self.optimizations,
-            self.spec.dr.mode,
             group,
             self.initial_leaders.get(&group).copied(),
         );
@@ -348,15 +347,10 @@ impl Cluster {
     }
 }
 
-/// Derive per-group Raft `Settings` from cluster baseline, optimization flags, and DR mode.
-///
-/// Enabling the experimental `ready_read_overlap` flag on a Balanced data group intentionally
-/// disables `skip_commit_sync` and `lease_read` because overlapped probes rely on commit-only
-/// Ready sync barriers and explicit ReadIndex rounds.
+/// Derive per-group Raft `Settings` from cluster baseline and optimization flags.
 pub(super) fn replica_settings(
     baseline: Baseline,
     optimizations: Optimizations,
-    mode: simpledb_common::native::Mode,
     group: u64,
     preferred_peer: Option<u64>,
 ) -> Settings {
@@ -365,55 +359,41 @@ pub(super) fn replica_settings(
     settings.merge_ready = optimizations.ready && group != META;
     settings.preferred_peer = preferred_peer;
     settings.piggyback_commits = group != META && !baseline.broadcast;
-    settings.ready_read_overlap = group != META
-        && mode == simpledb_common::native::Mode::Balanced
-        && optimizations.ready_read_overlap;
-    settings.overlap_commit_hint = settings.ready_read_overlap
-        && settings.piggyback_commits
-        && optimizations.overlap_commit_hint;
     // Commit-only HardState advances do not require fsync (Raft §5.4.1).
-    // Defer them unless ready_read_overlap or strict sync baseline is active.
-    settings.skip_commit_sync = !settings.ready_read_overlap && !baseline.sync;
+    settings.skip_commit_sync = !baseline.sync;
     // Monotonic-clock safe Leader Lease eliminates ReadIndex heartbeat RTTs on M & D.
-    settings.lease_read = !baseline.read && !settings.ready_read_overlap;
+    settings.lease_read = !baseline.read;
     settings
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use simpledb_common::native::Mode;
 
     #[test]
-    fn replica_settings_disable_lease_and_skip_commit_sync_only_when_overlap_active() {
+    fn replica_settings_respects_baseline_and_group_role() {
         let rec = Optimizations::recommended();
-        let data_rec = replica_settings(Baseline::default(), rec, Mode::Balanced, 2, Some(1));
+        let data_rec = replica_settings(Baseline::default(), rec, 2, Some(1));
         assert!(data_rec.merge_ready);
-        assert!(!data_rec.ready_read_overlap);
-        assert!(!data_rec.overlap_commit_hint);
+        assert!(data_rec.piggyback_commits);
         assert!(data_rec.skip_commit_sync);
         assert!(data_rec.lease_read);
 
-        let overlap =
-            Optimizations::parse("point,ready,ready_read_overlap,overlap_commit_hint").unwrap();
-        let data_overlap =
-            replica_settings(Baseline::default(), overlap, Mode::Balanced, 2, Some(1));
-        assert!(data_overlap.ready_read_overlap);
-        assert!(data_overlap.overlap_commit_hint);
-        assert!(!data_overlap.skip_commit_sync);
-        assert!(!data_overlap.lease_read);
+        let meta_rec = replica_settings(Baseline::default(), rec, META, None);
+        assert!(!meta_rec.merge_ready);
+        assert!(!meta_rec.piggyback_commits);
+        assert!(meta_rec.skip_commit_sync);
+        assert!(meta_rec.lease_read);
 
-        // META and Strict mode never activate ready_read_overlap, preserving lease & skip_commit_sync.
-        let meta_overlap =
-            replica_settings(Baseline::default(), overlap, Mode::Balanced, META, None);
-        assert!(!meta_overlap.ready_read_overlap);
-        assert!(meta_overlap.skip_commit_sync);
-        assert!(meta_overlap.lease_read);
-
-        let strict_overlap =
-            replica_settings(Baseline::default(), overlap, Mode::Strict, 2, Some(1));
-        assert!(!strict_overlap.ready_read_overlap);
-        assert!(strict_overlap.skip_commit_sync);
-        assert!(strict_overlap.lease_read);
+        let strict_baseline = Baseline {
+            sync: true,
+            read: true,
+            broadcast: true,
+            ..Baseline::default()
+        };
+        let data_base = replica_settings(strict_baseline, rec, 2, Some(1));
+        assert!(!data_base.piggyback_commits);
+        assert!(!data_base.skip_commit_sync);
+        assert!(!data_base.lease_read);
     }
 }

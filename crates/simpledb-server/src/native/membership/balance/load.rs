@@ -140,13 +140,14 @@ impl Sample {
             );
         }
         for (&g, p) in &d.placements {
+            let n_voters = p.peers.len();
             let obs = health::voters(nodes, g, &p.peers);
             let s = *obs
                 .iter()
                 .find(|s| s.is_leader() && s.serving)
                 .ok_or("missing group leader")?;
-            if obs.len() != 3 || obs.iter().any(|o| o.term != s.term || o.leader != s.peer) {
-                return Err("three stable voters do not yet agree on a leader");
+            if obs.len() != n_voters || obs.iter().any(|o| o.term != s.term || o.leader != s.peer) {
+                return Err("stable voters do not yet agree on a leader");
             }
             let n = p.peers[&s.peer];
             let mut load = GroupLoad {
@@ -155,7 +156,7 @@ impl Sample {
                 term: s.term,
                 config_index: s.config_index,
                 copy_bytes: r.bytes.get(&g).copied().unwrap_or(0).max(1 << 20),
-                zones: model::zones(spec.placement, &d.nodes, &p.peers, g == META)
+                zones: model::zones(spec.placement, spec.voters, &d.nodes, &p.peers, g == META)
                     .map_err(|_| "invalid zones")?,
                 ..Default::default()
             };
@@ -206,7 +207,7 @@ impl Sample {
                 load.leader_load = load.requests_per_sec + bytes + queue;
                 node.leader_load += load.leader_load;
             }
-            load.apply_us_per_sec = apply / 3;
+            load.apply_us_per_sec = apply / n_voters.max(1) as u64;
             load.replica_load = load.apply_us_per_sec / 1000 + load.write_bytes_per_sec / 32768;
             for id in p.peers.values() {
                 report.nodes.get_mut(id).unwrap().replica_load += load.replica_load;

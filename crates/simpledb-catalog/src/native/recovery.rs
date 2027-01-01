@@ -100,7 +100,7 @@ impl Recovery {
                             g.position.group == p.group.uuid
                                 && g.position.index > 0
                                 && g.position.term > 0
-                                && p.peers.len() == 3
+                                && p.peers.len() == p.group.voters.len()
                                 && p.peers.keys().all(|v| {
                                     g.applied.get(v).is_some_and(|i| *i >= g.position.index)
                                 })
@@ -133,7 +133,9 @@ impl Recovery {
                     || p.proof.through.len() != dir.placements.len()
                     || m.safe_ts < self.safe_ts
                     || !dir.placements.values().all(|p| {
-                        p.group.id == META || p.group.uuid != decision.group && p.peers.len() >= 3
+                        p.group.id == META
+                            || p.group.uuid != decision.group
+                                && p.peers.len() >= p.group.voters.len()
                     })
                     || !dir.placements.values().all(|placement| {
                         p.proof.through.get(&placement.group.uuid).is_some_and(|i| {

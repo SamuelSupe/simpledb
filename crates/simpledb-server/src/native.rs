@@ -588,12 +588,22 @@ pub async fn join(opts: Options, contacts: &[simpledb_common::native::Node]) -> 
     }
     let cfg = simpledb_common::config::ObjectStoreConfig::from_uri(&opts.spec.dr.root)
         .map_err(crate::sem_err)?;
-    start_member(
+    join_with_store(
         opts,
         simpledb_storage::ObjectStoreClient::new(&cfg)?,
-        Some(contacts),
+        contacts,
     )
     .await
+}
+pub async fn join_with_store(
+    opts: Options,
+    store: simpledb_storage::ObjectStoreClient,
+    contacts: &[simpledb_common::native::Node],
+) -> DbResult<Running> {
+    if opts.bootstrap {
+        return Err(crate::sem_err("joining and bootstrap are exclusive"));
+    }
+    start_member(opts, store, Some(contacts)).await
 }
 async fn start_member(
     opts: Options,

@@ -233,7 +233,7 @@ mod tests {
                 id: group_id,
                 uuid: Uuid::new_v4(),
                 name: format!("g{group_id}"),
-                voters: [1, 2, 3],
+                voters: vec![1, 2, 3],
             },
             peer: 1,
             learner: false,

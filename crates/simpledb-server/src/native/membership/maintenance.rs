@@ -54,7 +54,7 @@ fn verify_voters(
             .copied()
             .find(|s| s.is_leader() && s.serving)
             .ok_or_else(|| wait(format!("no serving leader for group {g}")))?;
-        if voters.len() != 3
+        if voters.len() != p.peers.len()
             || p.group.uuid != b.group
             || leader.term != b.term
             || offline.is_some_and(|n| p.peers.get(&leader.peer) == Some(&n))
@@ -71,7 +71,8 @@ fn verify_voters(
             })
         {
             return Err(wait(format!(
-                "group {g} needs three stable voters through index {}",
+                "group {g} needs {} stable voters through index {}",
+                p.peers.len(),
                 b.index
             )));
         }
@@ -328,7 +329,7 @@ impl Cluster {
             let now = tokio::time::Instant::now();
             for p in &peers {
                 let s = p.status();
-                if !s.is_leader() {
+                if !s.is_leader() || s.voters.len() <= 1 {
                     continue;
                 }
                 any_leader = true;

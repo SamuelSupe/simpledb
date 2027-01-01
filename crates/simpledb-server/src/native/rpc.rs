@@ -227,10 +227,9 @@ pub struct Info {
     pub restoring: std::collections::BTreeSet<u64>,
     pub mount_errors: BTreeMap<u64, String>,
     pub identity: simpledb_common::native::Identity,
-    #[serde(serialize_with = "diagnostics::groups")]
     pub groups: Vec<Status>,
     pub baseline: Baseline,
-    #[serde(default, serialize_with = "diagnostics::options")]
+    #[serde(default)]
     pub optimizations: super::Optimizations,
     #[serde(default)]
     pub read_replies: u64,
@@ -503,8 +502,8 @@ async fn accept(
         );
     }
     match &result {
-        Ok(Reply::Info(info)) => {
-            let body = diagnostics::encode_info(&result, info)
+        Ok(Reply::Info(_)) => {
+            let body = diagnostics::encode_info(&result)
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
             Ok(cluster.net.reply(RPC, &req, &body))
         }

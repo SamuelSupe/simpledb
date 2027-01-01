@@ -12,9 +12,34 @@ use std::{
 use uuid::Uuid;
 
 pub const META: u64 = 1;
+pub const DEFAULT_VOTERS: usize = 3;
 pub const HEADER_CLUSTER: &str = "x-db-cluster-uuid";
 pub const HEADER_GENERATION: &str = "x-db-generation";
 pub const GENERATION_MISMATCH: &str = "GENERATION_MISMATCH";
+
+fn default_voters() -> usize {
+    DEFAULT_VOTERS
+}
+
+fn is_default_voters(voters: &usize) -> bool {
+    *voters == DEFAULT_VOTERS
+}
+
+/// Validate that a Raft voter count is one of the supported odd replication factors (`1`, `3`, `5`).
+pub fn validate_voters(voters: usize) -> DbResult<usize> {
+    match voters {
+        1 | 3 | 5 => Ok(voters),
+        _ => Err(invalid(format!(
+            "unsupported Raft voter count {voters}; expected 1, 3, or 5"
+        ))),
+    }
+}
+
+/// Minimum quorum size for a Raft group with `voters` voting members (`voters / 2 + 1`).
+#[inline]
+pub const fn quorum(voters: usize) -> usize {
+    voters / 2 + 1
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -128,6 +153,9 @@ impl Default for Scheduling {
 pub struct ClusterSpec {
     pub identity: Identity,
     pub bootstrap_id: Uuid,
+    /// Raft replication factor per group (`1`, `3`, or `5`; defaults to `3` for backward compatibility).
+    #[serde(default = "default_voters", skip_serializing_if = "is_default_voters")]
+    pub voters: usize,
     #[serde(default)]
     pub placement: Placement,
     #[serde(default)]
@@ -135,8 +163,8 @@ pub struct ClusterSpec {
     pub dr: Backup,
     pub nodes: Vec<Node>,
     /// Only bootstrap voters use their node ID as their peer ID.
-    pub meta: [u64; 3],
-    pub streams: BTreeMap<String, [u64; 3]>,
+    pub meta: Vec<u64>,
+    pub streams: BTreeMap<String, Vec<u64>>,
     pub default_cell: String,
 }
 
@@ -145,7 +173,7 @@ pub struct Group {
     pub id: u64,
     pub uuid: Uuid,
     pub name: String,
-    pub voters: [u64; 3],
+    pub voters: Vec<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
@@ -916,10 +944,21 @@ impl Node {
 }
 
 impl Placement {
+    /// Validate voter role, host independence, and zone spread for a `1`-, `3`-, or `5`-voter group.
+    ///
+    /// - Every voter must satisfy the required role (`meta` or `data`) and occupy an independent physical host.
+    /// - Under `RequireThreeZones`:
+    ///   - `voters == 1`: requires 1 distinct host.
+    ///   - `voters == 3`: requires all 3 voters in 3 known, distinct zones (max 1 per zone).
+    ///   - `voters == 5`: requires all 5 voters in at least 3 known, distinct zones with no single
+    ///     zone holding a quorum (`<= 2` voters per zone, i.e. `< voters / 2 + 1`).
+    ///
     /// Returns the number of distinct known zones, used to rank otherwise legal placements.
-    pub fn check(self, nodes: [&Node; 3], meta: bool) -> DbResult<usize> {
+    pub fn check(self, nodes: &[&Node], meta: bool) -> DbResult<usize> {
+        let voters = validate_voters(nodes.len())?;
         let mut hosts = BTreeSet::new();
-        let mut zones = BTreeSet::new();
+        let mut zone_counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut known_voters = 0usize;
         for n in nodes {
             if !(if meta { n.meta } else { n.data }) {
                 return Err(invalid(format!("node {} lacks required role", n.id)));
@@ -928,13 +967,25 @@ impl Placement {
                 return Err(invalid("group voters must occupy independent hosts"));
             }
             if let Some(z) = &n.zone {
-                zones.insert(z.to_ascii_lowercase());
+                *zone_counts.entry(z.to_ascii_lowercase()).or_default() += 1;
+                known_voters += 1;
             }
         }
-        if self == Self::RequireThreeZones && zones.len() != 3 {
-            return Err(invalid("placement requires three known, distinct zones"));
+        let distinct_zones = zone_counts.len();
+        if self == Self::RequireThreeZones && voters >= 3 {
+            let min_zones = 3.min(voters);
+            let max_per_zone_allowed = quorum(voters) - 1;
+            let max_per_zone = zone_counts.values().copied().max().unwrap_or(0);
+            if known_voters != voters
+                || distinct_zones < min_zones
+                || max_per_zone > max_per_zone_allowed
+            {
+                return Err(invalid(format!(
+                    "placement requires all {voters} voters in at least {min_zones} known, distinct zones with at most {max_per_zone_allowed} voters per zone"
+                )));
+            }
         }
-        Ok(zones.len())
+        Ok(distinct_zones)
     }
 }
 
@@ -952,6 +1003,7 @@ impl ClusterSpec {
     }
 
     pub fn validate(&self) -> DbResult<()> {
+        let voters = validate_voters(self.voters)?;
         if self.identity.cluster_uuid.is_nil()
             || self.identity.generation == 0
             || self.bootstrap_id.is_nil()
@@ -960,13 +1012,17 @@ impl ClusterSpec {
                 "non-zero cluster, generation and bootstrap identifiers required",
             ));
         }
-        if self.nodes.len() < 3
+        let meta_nodes = self.nodes.iter().filter(|n| n.meta).count();
+        let data_nodes = self.nodes.iter().filter(|n| n.data).count();
+        if self.nodes.len() < voters
+            || meta_nodes < voters
+            || data_nodes < voters
             || self.streams.is_empty()
             || !self.streams.contains_key(&self.default_cell)
         {
-            return Err(invalid(
-                "need at least three nodes and a valid default stream",
-            ));
+            return Err(invalid(format!(
+                "need at least {voters} meta/data nodes and a valid default stream"
+            )));
         }
         let root = self
             .dr
@@ -1029,12 +1085,23 @@ impl ClusterSpec {
             if !valid_label(&g.name) || (g.id != META && g.name == "meta") {
                 return Err(invalid("invalid or reserved stream name"));
             }
-            let [a, b, c] = g.voters.map(|id| {
-                ids.get(&id)
-                    .copied()
-                    .ok_or_else(|| invalid(format!("unknown voter {id} in {}", g.name)))
-            });
-            self.placement.check([a?, b?, c?], g.id == META)?;
+            if g.voters.len() != voters {
+                return Err(invalid(format!(
+                    "group {} must have exactly {voters} voters, found {}",
+                    g.name,
+                    g.voters.len()
+                )));
+            }
+            let members = g
+                .voters
+                .iter()
+                .map(|id| {
+                    ids.get(id)
+                        .copied()
+                        .ok_or_else(|| invalid(format!("unknown voter {id} in {}", g.name)))
+                })
+                .collect::<DbResult<Vec<_>>>()?;
+            self.placement.check(&members, g.id == META)?;
         }
         Ok(())
     }
@@ -1048,8 +1115,12 @@ impl ClusterSpec {
 
     /// The bootstrap layout is immutable. Never derive group IDs again from live membership.
     pub fn groups(&self) -> impl Iterator<Item = Group> + '_ {
-        std::iter::once(("meta", self.meta))
-            .chain(self.streams.iter().map(|(name, v)| (name.as_str(), *v)))
+        std::iter::once(("meta", self.meta.as_slice()))
+            .chain(
+                self.streams
+                    .iter()
+                    .map(|(name, v)| (name.as_str(), v.as_slice())),
+            )
             .enumerate()
             .map(|(i, (name, voters))| {
                 let mut hash = Sha256::new();
@@ -1061,7 +1132,7 @@ impl ClusterSpec {
                     id: i as u64 + META,
                     uuid: Uuid::from_bytes(digest[..16].try_into().unwrap()),
                     name: name.into(),
-                    voters,
+                    voters: voters.to_vec(),
                 }
             })
     }
@@ -1071,7 +1142,7 @@ impl ClusterSpec {
     }
     pub fn summary(&self) -> serde_json::Value {
         serde_json::json!({"identity":self.identity,"manifest_digest":hex::encode(self.digest()),
-            "mode":self.dr.mode,"placement":self.placement,"scheduling":self.scheduling,"nodes":self.nodes.len(),
+            "voters":self.voters,"mode":self.dr.mode,"placement":self.placement,"scheduling":self.scheduling,"nodes":self.nodes.len(),
             "groups":self.groups().collect::<Vec<_>>()})
     }
 }

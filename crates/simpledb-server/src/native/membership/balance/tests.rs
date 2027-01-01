@@ -143,3 +143,156 @@ async fn spikes_or_changes_of_target_do_not_accumulate_a_stability_interval() {
     assert_eq!(next(4, &mut plans), Some(1));
     assert_eq!(plans[0].observations, 2);
 }
+
+#[tokio::test]
+async fn balance_handles_five_voter_zone_expansion_and_single_voter_groups() {
+    use simpledb_common::native::Node;
+    // 5-voter cluster with 6 nodes across 4 zones: initial voters [1..=5] cover 3 zones
+    // (z1, z1, z2, z2, z3), and node 6 is in z4. Balance must propose a Reason::Zone move
+    // improving 3 -> 4 zones without underflow when `zones > 3` and `caught_up.len() == 4`.
+    let mut spec = ClusterSpec::parse(include_bytes!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../deploy/native/cluster.example.json"
+    )))
+    .unwrap();
+    spec.voters = 5;
+    let zones_6 = ["z1", "z1", "z2", "z2", "z3", "z4"];
+    spec.nodes = (1..=6u64)
+        .map(|id| Node {
+            id,
+            store_id: Uuid::new_v4(),
+            host: format!("host-{id}"),
+            zone: Some(zones_6[id as usize - 1].into()),
+            sql: format!("http://127.0.0.1:{}", 19000 + id),
+            internal: format!("http://127.0.0.1:{}", 19100 + id),
+            peer_cert_sha256: None,
+            meta: true,
+            data: true,
+        })
+        .collect();
+    spec.meta = vec![1, 2, 3, 4, 5];
+    spec.streams = BTreeMap::from([("ls-0".into(), vec![1, 2, 3, 4, 5])]);
+    spec.default_cell = "ls-0".into();
+    spec.validate().unwrap();
+    let m = MetaMachine::new(Arc::new(spec.clone()));
+    let at = Position {
+        group: spec.groups().next().unwrap().uuid,
+        term: 2,
+        index: 5,
+    };
+    let op = MetaCommand::Bootstrap {
+        id: spec.bootstrap_id,
+        digest: spec.digest(),
+        lineage: Uuid::new_v4(),
+    };
+    m.apply(at, &bincode::serialize(&op).unwrap())
+        .await
+        .unwrap();
+    let MetaReply::Directory(d) = m.query(&MetaQuery::Directory).unwrap() else {
+        panic!()
+    };
+    let mut r = Report::default();
+    for id in 1..=6 {
+        r.nodes.insert(
+            id,
+            NodeLoad {
+                available: 64 << 30,
+                disk: 128 << 30,
+                used_permille: 400,
+                eligible: true,
+                millicores: 4000,
+                replicas: if id == 6 { 0 } else { 1 },
+                ..Default::default()
+            },
+        );
+    }
+    for id in [1u64, 2] {
+        r.groups.insert(
+            id,
+            GroupLoad {
+                node: 1,
+                leader: 1,
+                term: 2,
+                zones: 3,
+                caught_up: vec![2, 3, 4, 5],
+                copy_bytes: 64 << 20,
+                ..Default::default()
+            },
+        );
+    }
+    let plans = choose::choices(&spec, &d, &r, 1000).0;
+    assert!(
+        plans
+            .iter()
+            .any(|p| p.reason == Reason::Zone && p.target == 6 && p.before == 2 && p.after == 1),
+        "expected 5-voter zone upgrade plan (3 -> 4 zones => before=5-3=2, after=5-4=1), got {plans:?}"
+    );
+    // Missing one caught-up follower (3 instead of 4) blocks balance cleanly.
+    r.groups.get_mut(&1).unwrap().caught_up.pop();
+    r.groups.get_mut(&2).unwrap().caught_up.pop();
+    assert!(choose::choices(&spec, &d, &r, 1000).0.is_empty());
+
+    // 1-voter cluster with 2 nodes: `caught_up` is empty (0 followers), replica count balance still runs!
+    spec.voters = 1;
+    spec.nodes.truncate(2);
+    spec.meta = vec![1];
+    spec.streams = BTreeMap::from([("ls-0".into(), vec![1]), ("ls-1".into(), vec![1])]);
+    spec.validate().unwrap();
+    let m1 = MetaMachine::new(Arc::new(spec.clone()));
+    let at1 = Position {
+        group: spec.groups().next().unwrap().uuid,
+        term: 2,
+        index: 5,
+    };
+    let op1 = MetaCommand::Bootstrap {
+        id: spec.bootstrap_id,
+        digest: spec.digest(),
+        lineage: Uuid::new_v4(),
+    };
+    m1.apply(at1, &bincode::serialize(&op1).unwrap())
+        .await
+        .unwrap();
+    let MetaReply::Directory(d1) = m1.query(&MetaQuery::Directory).unwrap() else {
+        panic!()
+    };
+    let mut r1 = Report {
+        replica_gap: 2,
+        ..Default::default()
+    };
+    for id in 1..=2 {
+        r1.nodes.insert(
+            id,
+            NodeLoad {
+                available: 64 << 30,
+                disk: 128 << 30,
+                used_permille: 400,
+                eligible: true,
+                millicores: 4000,
+                replicas: if id == 1 { 2 } else { 0 },
+                leaders: if id == 1 { 2 } else { 0 },
+                ..Default::default()
+            },
+        );
+    }
+    for id in [1u64, 2, 3] {
+        r1.groups.insert(
+            id,
+            GroupLoad {
+                node: 1,
+                leader: 1,
+                term: 2,
+                zones: 1,
+                caught_up: vec![],
+                copy_bytes: 16 << 20,
+                ..Default::default()
+            },
+        );
+    }
+    let plans1 = choose::choices(&spec, &d1, &r1, 1000).0;
+    assert!(
+        plans1
+            .iter()
+            .any(|p| p.reason == Reason::ReplicaCount && p.source == 1 && p.target == 2),
+        "expected 1-voter replica count rebalance from node 1 to node 2, got {plans1:?}"
+    );
+}

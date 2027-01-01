@@ -221,9 +221,9 @@ impl FourNodeCluster {
         sql_addrs.insert(4, n4_sql);
         sql_urls.insert(4, format!("http://{n4_sql}"));
         // Place Data streams across all 4 nodes while keeping Meta on [1, 2, 3].
-        spec.streams.insert("ls-0".into(), [1, 2, 3]);
-        spec.streams.insert("ls-1".into(), [2, 3, 4]);
-        spec.streams.insert("ls-2".into(), [3, 4, 1]);
+        spec.streams.insert("ls-0".into(), vec![1, 2, 3]);
+        spec.streams.insert("ls-1".into(), vec![2, 3, 4]);
+        spec.streams.insert("ls-2".into(), vec![3, 4, 1]);
 
         let spec = Arc::new(spec);
         let data_root = tempfile::tempdir().unwrap();

@@ -19,8 +19,6 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-mod overlap;
-
 #[derive(Default)]
 struct Prefix {
     values: RwLock<Vec<u8>>,
@@ -1074,6 +1072,273 @@ async fn sec_non_contiguous_msg_append_never_panics_or_corrupts_quorum() {
     let ack2 = leader.propose(vec![22]).await.unwrap();
     until(|| nodes[&2].status().applied >= ack2.position.index).await;
     assert_eq!(nodes[&2].status().applied, ack2.position.index);
+
+    pump.abort();
+    for p in nodes.values() {
+        p.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn single_voter_raft_elections_lease_reads_recovery_and_conf_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tx, mut rx) = mpsc::channel::<Outbound>(256);
+    let group = Group {
+        id: 2,
+        uuid: uuid::Uuid::new_v4(),
+        name: "ls-0".into(),
+        voters: vec![1],
+    };
+    let identity = Identity {
+        cluster_uuid: uuid::Uuid::new_v4(),
+        generation: 1,
+    };
+    let spec_1 = Replica {
+        identity,
+        group: group.clone(),
+        peer: 1,
+        learner: false,
+    };
+    let sm_1 = Arc::new(Prefix::default());
+    let peer_1 = Peer::start(
+        Journal::open(&dir.path().join("1")).unwrap(),
+        spec_1.clone(),
+        true,
+        sm_1.clone(),
+        tx.clone(),
+        Settings {
+            tick: Duration::from_millis(30),
+            election_ticks: 10,
+            lease_read: true,
+            skip_commit_sync: true,
+            ..settings()
+        },
+    )
+    .await
+    .unwrap();
+    let peers = Arc::new(RwLock::new(BTreeMap::from([(1u64, peer_1.clone())])));
+    let route = peers.clone();
+    let pump = tokio::spawn(async move {
+        while let Some(packet) = rx.recv().await {
+            let m = packet.message;
+            let dst = route.read().get(&m.to).cloned();
+            if let Some(p) = dst {
+                let _ = p.receive(m);
+            }
+        }
+    });
+
+    // Self-election, writes, reads, and leader lease all work cleanly with 1 voter.
+    until(|| peer_1.is_serving_leader()).await;
+    assert_eq!(peer_1.status().voters, vec![1]);
+    let ack1 = peer_1.propose(b"hello-1-voter".to_vec()).await.unwrap();
+    assert_eq!(ack1.result, b"hello-1-voter");
+    let pos = peer_1.read_index().await.unwrap();
+    assert!(pos.index >= ack1.position.index);
+    until(|| peer_1.has_valid_lease()).await;
+    assert!(peer_1.try_lease_read().is_some());
+    peer_1.checkpoint().await.unwrap();
+
+    // Cold restart recovery on the 1-voter journal preserves state and resumes serving.
+    peer_1.shutdown().await;
+    let sm_reopened = Arc::new(Prefix::default());
+    let peer_1 = Peer::start(
+        Journal::open(&dir.path().join("1")).unwrap(),
+        spec_1,
+        false,
+        sm_reopened.clone(),
+        tx.clone(),
+        Settings {
+            tick: Duration::from_millis(30),
+            election_ticks: 10,
+            lease_read: true,
+            skip_commit_sync: true,
+            ..settings()
+        },
+    )
+    .await
+    .unwrap();
+    peers.write().insert(1, peer_1.clone());
+    until(|| peer_1.is_serving_leader()).await;
+    assert_eq!(*sm_reopened.values.read(), b"hello-1-voter");
+    let ack2 = peer_1.propose(b"-after-restart".to_vec()).await.unwrap();
+    assert_eq!(*sm_reopened.values.read(), b"hello-1-voter-after-restart");
+
+    // Live 1-voter replacement via Journal::provision + AddLearner -> EnterJoint -> LeaveJoint.
+    let spec_2 = Replica {
+        identity,
+        group,
+        peer: 2,
+        learner: true,
+    };
+    let hist_cfg = peer_1.configuration_at(ack1.position).await.unwrap();
+    let journal_2 = Journal::open(&dir.path().join("2")).unwrap();
+    journal_2
+        .provision(
+            None,
+            &spec_2,
+            ack1.position,
+            &hist_cfg,
+            b"hello-1-voter".to_vec(),
+        )
+        .unwrap();
+    let sm_2 = Arc::new(Prefix::default());
+    let peer_2 = Peer::start(
+        journal_2,
+        spec_2,
+        false,
+        sm_2.clone(),
+        tx.clone(),
+        settings(),
+    )
+    .await
+    .unwrap();
+    peers.write().insert(2, peer_2.clone());
+
+    let mk_cc = |ops: &[(u64, ConfChangeType)], explicit: bool| {
+        let mut cc = ConfChangeV2::default();
+        if explicit {
+            cc.set_transition(ConfChangeTransition::Explicit);
+        }
+        for &(node_id, ct) in ops {
+            let mut single = ConfChangeSingle {
+                node_id,
+                ..Default::default()
+            };
+            single.set_change_type(ct);
+            cc.mut_changes().push(single);
+        }
+        cc
+    };
+    peer_1
+        .change(mk_cc(&[(2, ConfChangeType::AddLearnerNode)], false))
+        .await
+        .unwrap();
+    until(|| peer_2.status().applied >= ack2.position.index).await;
+    peer_1
+        .change(mk_cc(
+            &[
+                (2, ConfChangeType::AddNode),
+                (1, ConfChangeType::RemoveNode),
+            ],
+            true,
+        ))
+        .await
+        .unwrap();
+    peer_1.change(mk_cc(&[], false)).await.unwrap();
+    until(|| {
+        let s = peer_2.status();
+        s.is_leader() && s.serving && s.voters == vec![2] && s.outgoing.is_empty()
+    })
+    .await;
+    peer_2.propose(b"-on-node2".to_vec()).await.unwrap();
+    assert_eq!(
+        *sm_2.values.read(),
+        b"hello-1-voter-after-restart-on-node2"
+    );
+
+    pump.abort();
+    peer_1.shutdown().await;
+    peer_2.shutdown().await;
+}
+
+#[tokio::test]
+async fn five_voter_raft_survives_two_simultaneous_failures_and_blocks_on_three() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tx, mut rx) = mpsc::channel::<Outbound>(512);
+    let group = Group {
+        id: 2,
+        uuid: uuid::Uuid::new_v4(),
+        name: "ls-0".into(),
+        voters: vec![1, 2, 3, 4, 5],
+    };
+    let identity = Identity {
+        cluster_uuid: uuid::Uuid::new_v4(),
+        generation: 1,
+    };
+    let mut nodes = BTreeMap::new();
+    let mut machines = BTreeMap::new();
+    for id in 1..=5u64 {
+        let sm = Arc::new(Prefix::default());
+        let peer = Peer::start(
+            Journal::open(&dir.path().join(id.to_string())).unwrap(),
+            Replica {
+                identity,
+                group: group.clone(),
+                peer: id,
+                learner: false,
+            },
+            true,
+            sm.clone(),
+            tx.clone(),
+            Settings {
+                tick: Duration::from_millis(30),
+                election_ticks: 10,
+                lease_read: true,
+                skip_commit_sync: true,
+                ..settings()
+            },
+        )
+        .await
+        .unwrap();
+        nodes.insert(id, peer);
+        machines.insert(id, sm);
+    }
+    let blocked = Arc::new(RwLock::new(std::collections::BTreeSet::<u64>::new()));
+    let route = nodes.clone();
+    let blocked_pump = blocked.clone();
+    let pump = tokio::spawn(async move {
+        while let Some(packet) = rx.recv().await {
+            let m = packet.message;
+            {
+                let b = blocked_pump.read();
+                if b.contains(&m.from) || b.contains(&m.to) {
+                    continue;
+                }
+            }
+            let _ = route[&m.to].receive(m);
+        }
+    });
+
+    nodes[&1].campaign().await.unwrap();
+    until(|| nodes[&1].is_serving_leader()).await;
+    let mut voters = nodes[&1].status().voters;
+    voters.sort();
+    assert_eq!(voters, vec![1, 2, 3, 4, 5]);
+    let ack1 = nodes[&1].propose(b"five-way-".to_vec()).await.unwrap();
+    until(|| (1..=5).all(|id| nodes[&id].status().applied >= ack1.position.index)).await;
+
+    // Simultaneously kill/isolate 2 nodes (including the current leader 1 + follower 5).
+    blocked.write().extend([1u64, 5u64]);
+    until(|| [2u64, 3, 4].iter().any(|id| nodes[id].is_serving_leader())).await;
+    let new_leader_id = [2u64, 3, 4]
+        .into_iter()
+        .find(|id| nodes[id].is_serving_leader())
+        .unwrap();
+    let new_leader = &nodes[&new_leader_id];
+
+    // Remaining 3/5 quorum must still commit writes and serve linearizable reads!
+    let ack2 = new_leader.propose(b"quorum-3-of-5".to_vec()).await.unwrap();
+    let rd = new_leader.read_index().await.unwrap();
+    assert!(rd.index >= ack2.position.index);
+    until(|| [2u64, 3, 4].iter().all(|id| nodes[id].status().applied >= ack2.position.index)).await;
+    assert_eq!(*machines[&new_leader_id].values.read(), b"five-way-quorum-3-of-5");
+
+    // Isolating a 3rd node leaves only 2/5 voters -> lease must expire (no quorum).
+    let third = [2u64, 3, 4]
+        .into_iter()
+        .find(|&id| id != new_leader_id)
+        .unwrap();
+    blocked.write().insert(third);
+    until(|| !new_leader.has_valid_lease()).await;
+    assert!(new_leader.try_lease_read().is_none());
+
+    // Healing restores all 5 nodes to full convergence.
+    blocked.write().clear();
+    until(|| {
+        (1..=5).all(|id| *machines[&id].values.read() == b"five-way-quorum-3-of-5")
+    })
+    .await;
 
     pump.abort();
     for p in nodes.values() {

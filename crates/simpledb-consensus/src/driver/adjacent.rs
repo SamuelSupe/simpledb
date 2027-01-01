@@ -73,17 +73,6 @@ impl<B: WalBackend> Driver<B> {
             && p.committed_index < msg.commit)
             .then_some(p.committed_index)
     }
-    // Only the verified, fresh heartbeat-only successor may use this while
-    // applied trails commit. The committed prefix contains no config change.
-    pub(super) fn restrict_probe_hints(&mut self, messages: &mut [Message]) {
-        for msg in messages {
-            if let Some(known) = self.known_commit(msg) {
-                msg.commit = known;
-                self.counters.deferred_read_commits += 1;
-                self.overlap.early_hints += 1;
-            }
-        }
-    }
     fn plain_replication(&self) -> bool {
         let r = &self.node.raft;
         self.reads.is_empty()

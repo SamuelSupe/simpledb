@@ -129,7 +129,13 @@ impl Planner<'_> {
             }
         }
         if zones > g.zones {
-            self.add(m, Reason::Zone, (3 - g.zones) as u64, (3 - zones) as u64);
+            let max_zones = self.spec.voters;
+            self.add(
+                m,
+                Reason::Zone,
+                max_zones.saturating_sub(g.zones) as u64,
+                max_zones.saturating_sub(zones) as u64,
+            );
             return;
         }
         if m.group == META {
@@ -156,10 +162,10 @@ impl Planner<'_> {
     }
     fn collect(&mut self) {
         for (&group, g) in &self.r.groups {
-            if g.caught_up.len() != 2 {
+            let p = &self.d.placements[&group].peers;
+            if g.caught_up.len() + 1 != p.len() {
                 continue;
             }
-            let p = &self.d.placements[&group].peers;
             let ctl = &self.d.fleet.control;
             if ctl.eligible(Automation::Leader, group, self.ms) {
                 for &target in &g.caught_up {
@@ -188,9 +194,13 @@ impl Planner<'_> {
                     }
                     let mut moved = p.clone();
                     moved.insert(from, target);
-                    if let Ok(coverage) =
-                        model::zones(self.spec.placement, &self.d.nodes, &moved, group == META)
-                    {
+                    if let Ok(coverage) = model::zones(
+                        self.spec.placement,
+                        self.spec.voters,
+                        &self.d.nodes,
+                        &moved,
+                        group == META,
+                    ) {
                         self.evaluate(
                             Edge {
                                 group,

@@ -7,7 +7,10 @@ use simpledb_common::config::{
     AuditSinkConfig, AuthConfig, LogConfig, NodeFileConfig,
     ObjectStoreConfig as Osc, ObservabilityConfig, OtelConfig, StorageConfig, TlsConfig, TxnConfig,
 };
-use simpledb_common::native::ClusterSpec;
+use simpledb_common::native::{
+    Backup, ClusterSpec, DEFAULT_VOTERS, Identity, Mode, Node, Placement, Scheduling,
+    validate_voters,
+};
 use simpledb_common::{Datum, Durability as Dur, TenantContext};
 use simpledb_mysql_proxy::cli::{MysqlProxyArgs, run_mysql_proxy_cli};
 use simpledb_server::native::{
@@ -247,9 +250,46 @@ enum Membership {
     },
 }
 
+fn parse_voters_arg(s: &str) -> Result<usize, String> {
+    let n: usize = s
+        .parse()
+        .map_err(|_| format!("invalid voter count '{s}'; expected 1, 3, or 5"))?;
+    validate_voters(n).map_err(|e| e.to_string())
+}
+
 #[derive(Subcommand)]
 enum ClusterOp {
     NativeFormat,
+    /// Generate a validated bootstrap ClusterSpec JSON manifest with 1, 3, or 5 Raft voters per group.
+    InitNative {
+        /// Raft voter count per group (`1`, `3`, or `5`).
+        #[arg(long, default_value_t = DEFAULT_VOTERS, value_parser = parse_voters_arg)]
+        voters: usize,
+        /// Total initial cluster nodes (defaults to `--voters`).
+        #[arg(long)]
+        nodes: Option<usize>,
+        /// Number of initial data streams (`ls-0 .. ls-(N-1)`).
+        #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u16).range(1..=64))]
+        streams: u16,
+        /// Recovery object store root (`s3://bucket/prefix`).
+        #[arg(long, default_value = "s3://simpledb/native-demo")]
+        dr_root: String,
+        /// Enforce anti-quorum zone spread across at least 3 failure zones (for 3- or 5-voter clusters).
+        #[arg(long)]
+        require_three_zones: bool,
+        /// Use Strict (zero-RPO) backup mode instead of Balanced.
+        #[arg(long)]
+        strict: bool,
+        /// Base TCP port for SQL listeners (node `i` uses `base_sql_port + i - 1`).
+        #[arg(long, default_value_t = 19001)]
+        base_sql_port: u16,
+        /// Base TCP port for internal Raft/RPC listeners (node `i` uses `base_internal_port + i - 1`).
+        #[arg(long, default_value_t = 19101)]
+        base_internal_port: u16,
+        /// Optional output file path (prints pretty JSON to stdout when omitted).
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
     /// Loopback mTLS liveness. No consensus, DNS, SQL or S3 dependencies.
     NativeLive {
         #[arg(long)]
@@ -260,6 +300,9 @@ enum ClusterOp {
     ValidateNative {
         #[arg(long)]
         file: PathBuf,
+        /// Optional assertion that the manifest specifies exactly this voter count (`1`, `3`, or `5`).
+        #[arg(long, value_parser = parse_voters_arg)]
+        voters: Option<usize>,
     },
     NativeStatus(PeerOptions),
     Membership {
@@ -742,6 +785,34 @@ async fn run_cluster_op(operation: ClusterOp) -> Result<()> {
             serde_json::json!({"live": true})
         }
         ClusterOp::NativeFormat => serde_json::json!({"native_format": NATIVE_FORMAT}),
+        ClusterOp::InitNative {
+            voters,
+            nodes,
+            streams,
+            dr_root,
+            require_three_zones,
+            strict,
+            base_sql_port,
+            base_internal_port,
+            output,
+        } => {
+            let spec = build_native_manifest(
+                voters,
+                nodes,
+                usize::from(streams),
+                dr_root,
+                require_three_zones,
+                strict,
+                base_sql_port,
+                base_internal_port,
+            )?;
+            if let Some(path) = output {
+                fs::write(&path, serde_json::to_vec_pretty(&spec)?)?;
+                spec.summary()
+            } else {
+                serde_json::to_value(&spec)?
+            }
+        }
         ClusterOp::Membership { peer, action } => {
             let (_, net) = peer.network()?;
             let cmd = match action {
@@ -778,7 +849,18 @@ async fn run_cluster_op(operation: ClusterOp) -> Result<()> {
             };
             serde_json::to_value(administer(&net, cmd).await?)?
         }
-        ClusterOp::ValidateNative { file } => ClusterSpec::parse(&fs::read(file)?)?.summary(),
+        ClusterOp::ValidateNative { file, voters } => {
+            let spec = ClusterSpec::parse(&fs::read(file)?)?;
+            if let Some(expected) = voters {
+                ensure!(
+                    spec.voters == expected,
+                    "manifest voter count {} does not match expected --voters {}",
+                    spec.voters,
+                    expected
+                );
+            }
+            spec.summary()
+        }
         ClusterOp::VerifyNativeBase { file } => {
             let spec = Arc::new(ClusterSpec::parse(&fs::read(file)?)?);
             serde_json::to_value(native::verify_baseline(spec).await?)?
@@ -835,6 +917,82 @@ async fn run_cluster_op(operation: ClusterOp) -> Result<()> {
     };
     println!("{}", serde_json::to_string_pretty(&out)?);
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_native_manifest(
+    voters: usize,
+    nodes: Option<usize>,
+    streams: usize,
+    dr_root: String,
+    require_three_zones: bool,
+    strict: bool,
+    base_sql_port: u16,
+    base_internal_port: u16,
+) -> Result<ClusterSpec> {
+    let voters = validate_voters(voters)?;
+    let node_count = nodes.unwrap_or(voters);
+    ensure!(
+        node_count >= voters,
+        "--nodes ({node_count}) must be at least --voters ({voters})"
+    );
+    let mut node_list = Vec::with_capacity(node_count);
+    for idx in 0..node_count {
+        let id = idx as u64 + 1;
+        let offset = u16::try_from(idx).map_err(|_| anyhow::anyhow!("too many nodes"))?;
+        let sql_port = base_sql_port
+            .checked_add(offset)
+            .ok_or_else(|| anyhow::anyhow!("SQL port range overflow"))?;
+        let internal_port = base_internal_port
+            .checked_add(offset)
+            .ok_or_else(|| anyhow::anyhow!("internal port range overflow"))?;
+        node_list.push(Node {
+            id,
+            store_id: uuid::Uuid::new_v4(),
+            host: format!("db-{id}"),
+            zone: Some(format!("zone-{id}")),
+            sql: format!("http://127.0.0.1:{sql_port}"),
+            internal: format!("http://127.0.0.1:{internal_port}"),
+            peer_cert_sha256: None,
+            meta: true,
+            data: true,
+        });
+    }
+    let meta: Vec<u64> = (1..=voters as u64).collect();
+    let mut stream_map = std::collections::BTreeMap::new();
+    for s in 0..streams {
+        let group_voters: Vec<u64> = (0..voters)
+            .map(|k| ((s + k) % node_count) as u64 + 1)
+            .collect();
+        stream_map.insert(format!("ls-{s}"), group_voters);
+    }
+    let spec = ClusterSpec {
+        identity: Identity {
+            cluster_uuid: uuid::Uuid::new_v4(),
+            generation: 1,
+        },
+        bootstrap_id: uuid::Uuid::new_v4(),
+        voters,
+        placement: if require_three_zones {
+            Placement::RequireThreeZones
+        } else {
+            Placement::PreferZone
+        },
+        scheduling: Scheduling::default(),
+        dr: Backup {
+            root: dr_root,
+            mode: if strict { Mode::Strict } else { Mode::Balanced },
+            interval_ms: 200,
+            max_unprotected_bytes: 8 << 30,
+            reserve_disk_bytes: 1 << 30,
+        },
+        nodes: node_list,
+        meta,
+        streams: stream_map,
+        default_cell: "ls-0".into(),
+    };
+    spec.validate()?;
+    Ok(spec)
 }
 
 fn load_command_log_config(cmd: &Command) -> Option<LogConfig> {
@@ -1133,5 +1291,78 @@ mod tests {
         assert!(args.require_tls);
         assert_eq!(args.slow_query_ms, Some(25));
         assert_eq!(args.otlp_traces_endpoint.as_deref(), Some("http://127.0.0.1:4318"));
+    }
+
+    #[test]
+    fn test_init_native_and_validate_voters_cli() {
+        for v in [1usize, 3, 5] {
+            let cli = Cli::try_parse_from([
+                "simpledb",
+                "cluster",
+                "init-native",
+                "--voters",
+                &v.to_string(),
+                "--require-three-zones",
+            ])
+            .unwrap();
+            let Command::Cluster {
+                operation: ClusterOp::InitNative { voters, require_three_zones, .. },
+            } = cli.command
+            else {
+                panic!("expected InitNative");
+            };
+            assert_eq!(voters, v);
+            assert!(require_three_zones);
+
+            let spec = build_native_manifest(
+                v,
+                None,
+                3,
+                "s3://simpledb/test".into(),
+                true,
+                false,
+                19001,
+                19101,
+            )
+            .unwrap();
+            assert_eq!(spec.voters, v);
+            assert_eq!(spec.meta.len(), v);
+            assert!(spec.streams.values().all(|sv| sv.len() == v));
+            let json = serde_json::to_vec(&spec).unwrap();
+            let reparsed = ClusterSpec::parse(&json).unwrap();
+            assert_eq!(reparsed, spec);
+        }
+
+        // Default --voters must be 3 for backward compatibility.
+        let def = Cli::try_parse_from(["simpledb", "cluster", "init-native"]).unwrap();
+        let Command::Cluster {
+            operation: ClusterOp::InitNative { voters, .. },
+        } = def.command
+        else {
+            panic!("expected InitNative");
+        };
+        assert_eq!(voters, 3);
+
+        // Invalid even / zero / >5 voter counts must be rejected by CLI parser.
+        for bad in ["0", "2", "4", "6", "7"] {
+            assert!(
+                Cli::try_parse_from(["simpledb", "cluster", "init-native", "--voters", bad])
+                    .is_err(),
+                "voter count {bad} must be rejected"
+            );
+            assert!(
+                Cli::try_parse_from([
+                    "simpledb",
+                    "cluster",
+                    "validate-native",
+                    "--file",
+                    "/tmp/cluster.json",
+                    "--voters",
+                    bad
+                ])
+                .is_err(),
+                "validate-native --voters {bad} must be rejected"
+            );
+        }
     }
 }

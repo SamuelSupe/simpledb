@@ -10,7 +10,7 @@ use raft::{
     eraftpb::{ConfChange, Entry, EntryType, MessageType, Snapshot},
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::{
         Arc, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -21,8 +21,56 @@ use tokio::time::{Instant, MissedTickBehavior};
 use uuid::Uuid;
 
 mod adjacent;
-mod overlap;
-use overlap::{Inbox, ProofFence};
+
+struct Inbox {
+    rx: mpsc::Receiver<Event>,
+    // Usually the single event carried over from adjacent batching.
+    buffer: VecDeque<Event>,
+    next_tick: Instant,
+    tick: Duration,
+}
+
+impl Inbox {
+    fn new(rx: mpsc::Receiver<Event>, settings: Settings) -> Self {
+        Self {
+            rx,
+            buffer: VecDeque::new(),
+            next_tick: Instant::now() + settings.tick,
+            tick: settings.tick,
+        }
+    }
+
+    fn try_next(&mut self) -> Option<Event> {
+        self.buffer.pop_front().or_else(|| self.rx.try_recv().ok())
+    }
+
+    fn after_tick(&mut self, scheduled: Instant, now: Instant) {
+        let period = self.tick;
+        self.next_tick = scheduled + period;
+        // Interval returns the old deadline even when Skip has already moved
+        // the timer past several missed ticks. Keep the same phase. For very
+        // short periods keep the conservative bound inside timer tolerance.
+        let late = now.saturating_duration_since(scheduled);
+        if late >= period
+            && late > Duration::from_millis(5)
+            && let Ok(offset) = u64::try_from(late.as_nanos() % period.as_nanos())
+        {
+            self.next_tick = now + (period - Duration::from_nanos(offset));
+        }
+    }
+}
+
+#[test]
+fn missed_ticks_resume_on_the_original_interval_boundary() {
+    let (_, rx) = mpsc::channel(1);
+    let mut inbox = Inbox::new(rx, Settings::default());
+    let period = inbox.tick;
+    let start = inbox.next_tick;
+    inbox.after_tick(start, start + period * 2 + period / 3);
+    assert_eq!(inbox.next_tick, start + period * 3);
+    inbox.after_tick(start + period * 3, start + period * 3 + period / 5);
+    assert_eq!(inbox.next_tick, start + period * 4);
+}
 
 /// Validate that any `MsgAppend` carries strictly contiguous entry indices starting at
 /// `msg.index + 1` (defense in depth against malformed peers and upstream raft-0.7.0 bugs).
@@ -129,7 +177,6 @@ struct Reader {
     index: Option<u64>,
     term: u64,
     since: Instant,
-    fence: Option<ProofFence>,
     timing: Option<Arc<ProbeTiming>>,
 }
 
@@ -159,15 +206,12 @@ struct Driver<B: WalBackend = RaftEngineBackend> {
     read_batch: Option<Vec<u8>>,
     waiting: usize,
     counters: PipelineStats,
-    overlap: OverlapStats,
-    persisted_ready: u64,
     last_ack: BTreeMap<u64, (u64, Instant)>,
     applied: u64,
     dispatched_apply: u64,
     applied_term: u64,
     last_config: u64,
     trace_ready: bool,
-    ready_read_overlap: bool,
     skip_commit_sync: bool,
     lease_read: bool,
     lease_duration: Duration,
@@ -475,8 +519,6 @@ impl Peer {
         {
             let apply_machine = machine.clone();
             let apply_ep = Arc::downgrade(&inner);
-            #[cfg(test)]
-            let apply_journal = node.store().journal.clone();
             tokio::spawn(async move {
                 'worker: while let Some(batch) = apply_rx.recv().await {
                     let mut last_at = None::<Position>;
@@ -513,8 +555,6 @@ impl Peer {
                                     } else {
                                         Err(unknown())
                                     };
-                                    #[cfg(test)]
-                                    apply_journal.crash_cut(true);
                                     let _ = p.reply.send(r);
                                 }
                             }
@@ -562,16 +602,13 @@ impl Peer {
             read_batch: None,
             waiting: 0,
             counters: Default::default(),
-            overlap: Default::default(),
-            persisted_ready: 0,
             last_ack: Default::default(),
             applied,
             dispatched_apply: applied,
             applied_term,
             last_config: applied,
             trace_ready: settings.trace_ready,
-            ready_read_overlap: settings.ready_read_overlap,
-            skip_commit_sync: settings.skip_commit_sync && !settings.ready_read_overlap,
+            skip_commit_sync: settings.skip_commit_sync,
             lease_read,
             lease_duration,
             lease_term: 0,
@@ -583,7 +620,7 @@ impl Peer {
             apply_tx,
             apply_done_rx,
         };
-        driver.ready(None).await?;
+        driver.ready().await?;
         driver.drain_apply().await?;
         driver.publish();
         tokio::spawn(async move {
@@ -714,7 +751,7 @@ impl Peer {
             .clone()
             .try_acquire_many_owned(m.compute_size())
             .map_err(|_| busy("raft inbound bytes exhausted"))?;
-        let arrival = ((self.0.settings.ready_read_overlap || self.0.settings.trace_ready)
+        let arrival = (self.0.settings.trace_ready
             && m.get_msg_type() == MessageType::MsgHeartbeatResponse
             && !m.get_context().is_empty())
         .then(Instant::now);
@@ -1129,14 +1166,15 @@ impl<B: WalBackend> Driver<B> {
             );
             self.cached_conf_index = self.last_config;
         }
-        let serving = r.state == StateRole::Leader
-            && self.applied_term == r.term
-            && r.lead_transferee.is_none();
         let stable = self.node.store().last_index().unwrap_or_default();
         let committed = r.raft_log.committed;
         let has_outgoing = !self.cached_conf.1.is_empty();
         let transferring = r.lead_transferee.is_some();
         let is_voter = self.cached_conf.0.contains(&self.spec.peer);
+        let serving = r.state == StateRole::Leader
+            && self.applied_term == r.term
+            && r.lead_transferee.is_none()
+            && (is_voter || has_outgoing);
         if let Some(ep) = self.endpoint.upgrade() {
             ep.applied.fetch_max(self.applied, Ordering::AcqRel);
             ep.committed.fetch_max(committed, Ordering::AcqRel);
@@ -1158,7 +1196,6 @@ impl<B: WalBackend> Driver<B> {
         let applied = self.applied;
         let config_index = self.last_config;
         let counters = self.counters;
-        let overlap = self.overlap;
         let is_leader_role = r.state == StateRole::Leader;
         let cached_conf = &self.cached_conf;
         let last_ack = &self.last_ack;
@@ -1200,7 +1237,6 @@ impl<B: WalBackend> Driver<B> {
             }
             s.fault = None;
             s.counters = counters;
-            s.overlap = overlap;
         });
     }
     fn can_hold_lease(&self) -> bool {
@@ -1210,7 +1246,31 @@ impl<B: WalBackend> Driver<B> {
             && self.applied_term == r.term
             && r.lead_transferee.is_none()
             && !r.has_pending_conf()
+            && r.prs().conf().voters().contains(self.spec.peer)
             && r.prs().conf().to_conf_state().voters_outgoing.is_empty()
+    }
+    /// When a leader removes itself from the voter set (e.g. after LeaveJoint on a
+    /// 1-voter replacement), raft-rs keeps it in Leader state until leadership is
+    /// handed off. Transfer immediately to the best remaining voter so the new
+    /// configuration takes over cleanly without stalling on heartbeats.
+    fn handoff_if_removed_leader(&mut self) {
+        let r = &self.node.raft;
+        if r.state != StateRole::Leader || r.lead_transferee.is_some() {
+            return;
+        }
+        let cs = r.prs().conf().to_conf_state();
+        if cs.voters.contains(&self.spec.peer) || !cs.voters_outgoing.is_empty() {
+            return;
+        }
+        if let Some(target) = cs
+            .voters
+            .iter()
+            .copied()
+            .max_by_key(|id| r.prs().get(*id).map_or(0, |p| p.matched))
+        {
+            self.invalidate_lease();
+            self.node.transfer_leader(target);
+        }
     }
     fn invalidate_lease(&mut self) {
         self.lease_until = None;
@@ -1412,6 +1472,7 @@ impl<B: WalBackend> Driver<B> {
                     .store(!cs.voters_outgoing.is_empty(), Ordering::Release);
             }
             self.configs.insert(e.index, cs);
+            self.handoff_if_removed_leader();
         }
         self.applied = e.index;
         self.dispatched_apply = e.index;
@@ -1431,8 +1492,6 @@ impl<B: WalBackend> Driver<B> {
             } else {
                 Err(unknown())
             };
-            #[cfg(test)]
-            self.node.store().journal.crash_cut(true);
             let _ = p.reply.send(r);
         }
         Ok(())
@@ -1476,7 +1535,101 @@ impl<B: WalBackend> Driver<B> {
         }
         Ok(())
     }
-    async fn ready(&mut self, mut window: Option<&mut Inbox>) -> DbResult<()> {
+    fn new_reader(&mut self) -> Vec<u8> {
+        let token = Uuid::new_v4().as_bytes().to_vec();
+        self.counters.read_rounds += 1;
+        self.reads.insert(
+            token.clone(),
+            Reader {
+                waiters: Vec::new(),
+                index: None,
+                term: self.node.raft.term,
+                since: Instant::now(),
+                timing: self.trace_ready.then(|| {
+                    Arc::new(ProbeTiming {
+                        round: self.counters.read_rounds,
+                        sent: Default::default(),
+                    })
+                }),
+            },
+        );
+        token
+    }
+    fn add_reader(
+        &mut self,
+        token: &[u8],
+        deadline: Instant,
+        reply: Reply,
+        point: Option<u64>,
+    ) {
+        let r = self.reads.get_mut(token).unwrap();
+        r.waiters.push((deadline, reply));
+        self.waiting += 1;
+        self.counters.read_requests += 1;
+        if let Some(peer) = self.endpoint.upgrade() {
+            let queued = peer
+                .settings
+                .deadline
+                .saturating_sub(deadline.saturating_duration_since(Instant::now()))
+                .as_micros() as u64;
+            self.counters.read_queue_us += queued;
+            if self.trace_ready
+                && let Some(point_id) = point
+            {
+                tracing::debug!(
+                    target: "simpledb::native_perf",
+                    group = self.spec.group.id,
+                    term = r.term,
+                    point_id,
+                    queued_us = queued,
+                    round = self.counters.read_rounds,
+                    "point admitted"
+                );
+            }
+        }
+        self.counters.peak_read_batch = self.counters.peak_read_batch.max(r.waiters.len() as u64);
+    }
+    fn record_arrival(&mut self, msg: &Message, at: Instant) {
+        if self.trace_ready
+            && msg.term == self.node.raft.term
+            && self.node.raft.prs().conf().voters().contains(msg.from)
+            && let Some(reader) = self.reads.get(msg.get_context())
+            && let Some(timing) = &reader.timing
+        {
+            tracing::debug!(
+                target: "simpledb::native_perf",
+                group = self.spec.group.id,
+                round = timing.round,
+                outbound_us = timing
+                    .sent
+                    .get()
+                    .map(|t| t.saturating_duration_since(reader.since).as_micros() as u64),
+                transport_us = timing
+                    .sent
+                    .get()
+                    .map(|t| at.saturating_duration_since(*t).as_micros() as u64),
+                probe_us = at.saturating_duration_since(reader.since).as_micros() as u64,
+                ack_queue_us = at.elapsed().as_micros() as u64,
+                "proof response"
+            );
+        }
+    }
+    fn record_proof(&mut self, reader: &Reader) {
+        if self.trace_ready
+            && let Some(timing) = &reader.timing
+        {
+            tracing::debug!(
+                target: "simpledb::native_perf",
+                group = self.spec.group.id,
+                round = timing.round,
+                index = reader.index,
+                applied = self.applied,
+                proof_us = reader.since.elapsed().as_micros() as u64,
+                "proof delivered"
+            );
+        }
+    }
+    async fn ready(&mut self) -> DbResult<()> {
         self.node.store().journal.healthy()?;
         while self.node.has_ready() {
             let commit = self.node.raft.raft_log.committed;
@@ -1516,7 +1669,6 @@ impl<B: WalBackend> Driver<B> {
             // sync. Never step the node again until Ready is advanced.
             let mut failed = Vec::new();
             self.dispatch(rd.take_messages(), &mut failed);
-            let mut early = None;
             if batch.is_empty() {
                 if self.skip_commit_sync
                     && !rd.must_sync()
@@ -1531,27 +1683,6 @@ impl<B: WalBackend> Driver<B> {
                 let trace = self.trace_ready.then_some((self.spec.group.id, number));
                 if let Some((group, ready)) = trace {
                     tracing::debug!(target:"simpledb::native_perf",group,ready,peer=self.spec.peer,leader=self.node.raft.leader_id,term=self.node.raft.term,config=self.last_config,first=rd.entries().first().map(|e|e.index),last=rd.entries().last().map(|e|e.index),commit=rd.hs().map(|h|h.commit),must_sync=rd.must_sync(),"ready");
-                    if !must_sync
-                        && self.node.raft.state == StateRole::Leader
-                        && group != simpledb_common::native::META
-                    {
-                        let reason = if !self.reads.is_empty()
-                            || self.node.raft.pending_read_count() != 0
-                            || self.node.raft.ready_read_count() != 0
-                        {
-                            "open_read"
-                        } else if self.proof_config().is_none() {
-                            "leader_or_config"
-                        } else if window.is_none() {
-                            "other_event"
-                        } else if !self.can_overlap(&rd) {
-                            "ready_or_log"
-                        } else {
-                            "eligible"
-                        };
-                        tracing::debug!(target:"simpledb::native_perf",group,ready,reason,
-                            carry=window.as_ref().is_some_and(|i| !i.buffer.is_empty()),"progress decision");
-                    }
                 }
                 if !rd.must_sync()
                     && self
@@ -1562,25 +1693,14 @@ impl<B: WalBackend> Driver<B> {
                     self.counters.progress_with_backlog += 1;
                 }
                 let ticket = self.node.store().submit_ready(batch, trace)?;
-                if let Some(inbox) = window.take()
-                    && self.can_overlap(&rd)
-                {
-                    self.overlap.eligible += 1;
-                    early = self
-                        .wait_progress(&mut rd, inbox, ticket, &mut failed)
-                        .await?;
-                } else {
-                    ticket.await?;
+                ticket.await?;
+                if !rd.entries().is_empty() {
+                    self.node.store().cache_entries(rd.entries());
                 }
-                if early.is_none() {
-                    if !rd.entries().is_empty() {
-                        self.node.store().cache_entries(rd.entries());
-                    }
-                    if let Some(hs) = rd.hs() {
-                        self.node.mut_store().finish_hs(number, hs.clone())?;
-                    } else {
-                        self.node.mut_store().clear_dirty_commit();
-                    }
+                if let Some(hs) = rd.hs() {
+                    self.node.mut_store().finish_hs(hs.clone())?;
+                } else {
+                    self.node.mut_store().clear_dirty_commit();
                 }
                 self.node.store().journal.healthy()?;
                 let elapsed = before.elapsed().as_micros() as u64;
@@ -1593,13 +1713,6 @@ impl<B: WalBackend> Driver<B> {
                     self.counters.progress_readies += 1;
                     self.counters.progress_sync_us += elapsed;
                 }
-            }
-            if let Some(early) = early {
-                // Both Ready records were already returned using async append.
-                // Calling advance_append here would acknowledge them twice.
-                self.report_failures(failed);
-                self.apply_progress(early).await?;
-                continue;
             }
             if !rd.snapshot().is_empty() {
                 self.drain_apply().await?;
@@ -1640,9 +1753,7 @@ impl<B: WalBackend> Driver<B> {
                     self.renew_lease(since, term);
                 }
             }
-            let number = rd.number();
             let mut light = self.node.advance_append(rd);
-            self.persisted_ready = number;
             send.extend(light.take_messages());
             apply.extend(light.take_committed_entries());
             // The LightReady commit index alone is volatile. Persisted entries and voter state
@@ -1673,11 +1784,6 @@ impl<B: WalBackend> Driver<B> {
         }
         self.node.store().journal.healthy()?;
         let mut completed = Vec::new();
-        let config = if self.overlap.early_rounds > 0 {
-            self.proof_config()
-        } else {
-            None
-        };
         self.reads.retain(|id, r| {
             let n = r.waiters.len();
             r.waiters
@@ -1686,21 +1792,14 @@ impl<B: WalBackend> Driver<B> {
             if r.waiters.is_empty() {
                 return false;
             }
-            if r.index.is_some_and(|idx| idx <= self.applied)
-                || r.term != self.node.raft.term
-                || r.fence.as_ref().is_some_and(|f| Some(f.config) != config)
-            {
+            if r.index.is_some_and(|idx| idx <= self.applied) || r.term != self.node.raft.term {
                 completed.push(id.clone());
             }
             true
         });
         for id in completed {
             let r = self.reads.remove(&id).unwrap();
-            let valid = self.node.raft.term == r.term
-                && r.fence
-                    .as_ref()
-                    .is_none_or(|f| f.permits(config, self.persisted_ready, r.index, self.applied));
-            let result = if valid {
+            let result = if self.node.raft.term == r.term {
                 self.record_proof(&r);
                 Ok(self.receipt())
             } else {
@@ -1773,8 +1872,11 @@ impl<B: WalBackend> Driver<B> {
             changer.simple(&cc.changes)
         }
         .map_err(fault)?;
-        if conf.to_conf_state().voters.len() != 3 {
-            return Err(fault("expected three incoming voters"));
+        let expected_voters = self.spec.group.voters.len();
+        if conf.to_conf_state().voters.len() != expected_voters {
+            return Err(fault(format!(
+                "expected {expected_voters} incoming voters"
+            )));
         }
         Ok(())
     }
@@ -1916,7 +2018,6 @@ impl<B: WalBackend> Driver<B> {
                             index: Some(committed),
                             term: self.node.raft.term,
                             since: Instant::now(),
-                            fence: None,
                             timing: None,
                         },
                     );
@@ -1924,13 +2025,13 @@ impl<B: WalBackend> Driver<B> {
                     self.counters.read_requests += 1;
                     return Ok(());
                 }
-                if !self.ready_read_overlap && self.applied < self.dispatched_apply {
+                if self.applied < self.dispatched_apply {
                     self.drain_apply().await?;
                 }
                 let token = if let Some(token) = &self.read_batch {
                     token.clone()
                 } else {
-                    let token = self.new_reader(None);
+                    let token = self.new_reader();
                     if local {
                         self.local_read_index(&token);
                     } else {
@@ -2017,6 +2118,7 @@ impl<B: WalBackend> Driver<B> {
                         }
                         self.node.mut_store().evict_stale_snapshot();
                         self.node.tick();
+                        self.handoff_if_removed_leader();
                         if !self.can_hold_lease() {
                             self.invalidate_lease();
                             if let Some(ep) = self.endpoint.upgrade() {
@@ -2034,7 +2136,6 @@ impl<B: WalBackend> Driver<B> {
             // Another group on the same journal may have lost its disk
             // even while this idle group had no Ready of its own.
             self.node.store().journal.healthy()?;
-            inbox.observe_head(self, event.as_ref());
             // Seal a read cohort before issuing its ReadIndex. An RPC arriving
             // after the proof starts must not consume the earlier proof.
             let merge = match &event {
@@ -2115,7 +2216,6 @@ impl<B: WalBackend> Driver<B> {
                 }
             }
             let mut check_next = settings.merge_ready;
-            let mut advanced = false;
             let mut drained_recv = 0usize;
             while let Some(e) = event.take() {
                 match e {
@@ -2234,7 +2334,7 @@ impl<B: WalBackend> Driver<B> {
                             if ack && self.node.raft.prs().get(from).is_some() {
                                 self.last_ack.insert(from, (term, Instant::now()));
                             }
-                            advanced = matches!(&adjacent, Some(adjacent::First::Leader { committed, .. })
+                            let advanced = matches!(&adjacent, Some(adjacent::First::Leader { committed, .. })
                                 if self.node.raft.raft_log.committed > *committed);
                             if let Some(first) = adjacent
                                 && !self.has_empty_append_in_msgs()
@@ -2249,11 +2349,11 @@ impl<B: WalBackend> Driver<B> {
                                 }
                             }
                             // Coalesce bursts of already-queued peer Raft messages into a single
-                            // `ready()` + `fsync` cycle when not awaiting an overlap read proof.
-                            // Never coalesce across an already-queued empty `MsgAppend` because
-                            // raft-0.7.0 `try_batching` / `is_continuous_ents` returns `true` for
-                            // empty `msg.entries`, which would merge re-probed entries with
-                            // `ents[0].index != msg.index + 1` onto the stale empty `MsgAppend`.
+                            // `ready()` + `fsync` cycle. Never coalesce across an already-queued
+                            // empty `MsgAppend` because raft-0.7.0 `try_batching` /
+                            // `is_continuous_ents` returns `true` for empty `msg.entries`, which
+                            // would merge re-probed entries with `ents[0].index != msg.index + 1`
+                            // onto the stale empty `MsgAppend`.
                             if event.is_none()
                                 && !advanced
                                 && !self.has_empty_append_in_msgs()
@@ -2304,8 +2404,7 @@ impl<B: WalBackend> Driver<B> {
                 }
             }
             self.read_batch = None;
-            let inspect = advanced && (settings.ready_read_overlap || settings.trace_ready);
-            self.ready(inspect.then_some(&mut inbox)).await?;
+            self.ready().await?;
             self.publish();
         }
         Ok(())

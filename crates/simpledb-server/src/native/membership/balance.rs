@@ -120,7 +120,11 @@ impl Cluster {
         if plans.is_empty() {
             mon.since.clear();
             let ctl = &d.fleet.control;
-            let reason = if view.groups.values().any(|g| g.caught_up.len() < 2) {
+            let reason = if view
+                .groups
+                .iter()
+                .any(|(id, g)| g.caught_up.len() + 1 < d.placements[id].peers.len())
+            {
                 "voter catch-up or heartbeat pending"
             } else if !ctl.paused.is_empty() {
                 "no eligible improvement with current scheduling switches"
@@ -128,7 +132,10 @@ impl Cluster {
                 "no improvement outside group cooldowns"
             } else if view.replica_gap > 1
                 || view.leader_gap > 1
-                || view.groups.values().any(|g| g.zones < 3)
+                || view
+                    .groups
+                    .iter()
+                    .any(|(id, g)| g.zones < d.placements[id].peers.len().min(3))
             {
                 "blocked by voter placement, zone, host, load or disk constraints"
             } else if view.groups.len().saturating_sub(1)

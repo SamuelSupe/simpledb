@@ -5,8 +5,7 @@
 //!   `point`, `ready`, `lazy_refresh`, `seal_notify`, `read_reply`, `point_queue`.
 //! - **Diagnostic flag** (off by default): `trace`.
 //! - **Experimental flags** (off by default; require explicit opt-in via
-//!   `SIMPLEDB_NATIVE_OPTIMIZATIONS` and emit a startup warning): `preupload`, `shadow_cut`,
-//!   `ready_read_overlap`, `overlap_commit_hint`.
+//!   `SIMPLEDB_NATIVE_OPTIMIZATIONS` and emit a startup warning): `preupload`, `shadow_cut`.
 use simpledb_common::DbResult;
 
 #[derive(Clone, Copy, Debug, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -26,12 +25,6 @@ pub struct Optimizations {
     pub read_reply: bool,
     #[serde(default)]
     pub point_queue: bool,
-    // RPC status carries these in a versioned tail. Adding fields here
-    // would shift every positional field following Optimizations in Info.
-    #[serde(skip)]
-    pub ready_read_overlap: bool,
-    #[serde(skip)]
-    pub overlap_commit_hint: bool,
 }
 
 impl Optimizations {
@@ -50,12 +43,7 @@ impl Optimizations {
     ];
 
     /// Experimental optimization flags that are off by default and require explicit opt-in.
-    pub const EXPERIMENTAL_FLAGS: &'static [&'static str] = &[
-        "preupload",
-        "shadow_cut",
-        "ready_read_overlap",
-        "overlap_commit_hint",
-    ];
+    pub const EXPERIMENTAL_FLAGS: &'static [&'static str] = &["preupload", "shadow_cut"];
 
     /// Default production-ready foreground optimizations when
     /// `SIMPLEDB_NATIVE_OPTIMIZATIONS` is not explicitly overridden.
@@ -74,8 +62,6 @@ impl Optimizations {
             trace: false,
             read_reply: true,
             point_queue: true,
-            ready_read_overlap: false,
-            overlap_commit_hint: false,
         }
     }
 
@@ -124,21 +110,12 @@ impl Optimizations {
         if self.shadow_cut {
             flags.push("shadow_cut");
         }
-        if self.ready_read_overlap {
-            flags.push("ready_read_overlap");
-        }
-        if self.overlap_commit_hint {
-            flags.push("overlap_commit_hint");
-        }
         flags
     }
 
     /// Returns `true` when any experimental optimization flag is enabled.
     pub fn is_experimental_enabled(self) -> bool {
-        self.preupload
-            || self.shadow_cut
-            || self.ready_read_overlap
-            || self.overlap_commit_hint
+        self.preupload || self.shadow_cut
     }
 
     /// Emit a startup warning whenever experimental optimization flags are enabled.
@@ -148,17 +125,10 @@ impl Optimizations {
             return;
         }
         let joined = experimental.join(",");
-        if self.ready_read_overlap {
-            tracing::warn!(
-                flags = %joined,
-                "experimental native optimizations enabled; `ready_read_overlap` disables `lease_read` and `skip_commit_sync` on balanced data groups"
-            );
-        } else {
-            tracing::warn!(
-                flags = %joined,
-                "experimental native optimizations enabled via SIMPLEDB_NATIVE_OPTIMIZATIONS"
-            );
-        }
+        tracing::warn!(
+            flags = %joined,
+            "experimental native optimizations enabled via SIMPLEDB_NATIVE_OPTIMIZATIONS"
+        );
     }
     pub(super) fn parse(value: &str) -> DbResult<Self> {
         let mut options = Self::default();
@@ -178,8 +148,11 @@ impl Optimizations {
                 "trace" => options.trace = true,
                 "read_reply" => options.read_reply = true,
                 "point_queue" => options.point_queue = true,
-                "ready_read_overlap" => options.ready_read_overlap = true,
-                "overlap_commit_hint" => options.overlap_commit_hint = true,
+                "ready_read_overlap" | "overlap_commit_hint" => {
+                    return Err(crate::sem_err(format!(
+                        "native optimization {name} has been removed"
+                    )));
+                }
                 _ => {
                     return Err(crate::sem_err(format!(
                         "unknown native optimization {name}"
@@ -196,16 +169,6 @@ impl Optimizations {
         if options.point_queue && !options.point {
             return Err(crate::sem_err("point_queue requires point"));
         }
-        if options.ready_read_overlap && !(options.ready && options.point) {
-            return Err(crate::sem_err(
-                "ready_read_overlap requires ready and point",
-            ));
-        }
-        if options.overlap_commit_hint && !options.ready_read_overlap {
-            return Err(crate::sem_err(
-                "overlap_commit_hint requires ready_read_overlap",
-            ));
-        }
         Ok(options)
     }
 }
@@ -214,15 +177,16 @@ impl Optimizations {
 mod tests {
     use super::*;
     #[test]
-    fn reject_incompatible_dispatch_policies() {
+    fn reject_incompatible_and_removed_dispatch_policies() {
         assert_eq!(Optimizations::parse("").unwrap(), Optimizations::default());
         for s in [
             "guarded",
             "double",
             "point_queue",
-            "ready,ready_read_overlap",
-            "point,ready_read_overlap",
-            "ready,point,overlap_commit_hint",
+            "ready_read_overlap",
+            "overlap_commit_hint",
+            "ready,point,ready_read_overlap",
+            "ready,point,ready_read_overlap,overlap_commit_hint",
             "conditional,guarded,double",
             "typo",
         ] {
@@ -233,11 +197,6 @@ mod tests {
                 .unwrap()
                 .guarded
         );
-        let full = Optimizations::parse("point,ready,ready_read_overlap").unwrap();
-        assert!(full.ready_read_overlap && !full.overlap_commit_hint);
-        let limited =
-            Optimizations::parse("point,ready,ready_read_overlap,overlap_commit_hint").unwrap();
-        assert!(limited.ready_read_overlap && limited.overlap_commit_hint);
     }
 
     #[test]
@@ -266,14 +225,5 @@ mod tests {
             vec!["preupload", "shadow_cut"]
         );
         assert!(archive_exp.stable_flags().is_empty());
-
-        let overlap =
-            Optimizations::parse("point,ready,ready_read_overlap,overlap_commit_hint").unwrap();
-        assert!(overlap.is_experimental_enabled());
-        assert_eq!(
-            overlap.experimental_flags(),
-            vec!["ready_read_overlap", "overlap_commit_hint"]
-        );
-        assert_eq!(overlap.stable_flags(), vec!["point", "ready"]);
     }
 }

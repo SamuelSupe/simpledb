@@ -108,6 +108,15 @@ impl Cluster {
         if s.peer != m.from {
             return Ok(());
         }
+        if m.before.len() <= 1 {
+            // For a 1-voter group, `m.from` is the sole voter until joint consensus adds `m.to`.
+            // Once in joint consensus (`s.voters` contains `m.to`), transfer leadership to `m.to`.
+            if !s.outgoing.is_empty() && s.voters.contains(&m.to) {
+                p.transfer_if(m.to, s).await?;
+                return Err(wait("awaiting leadership transfer to replacement voter"));
+            }
+            return Ok(());
+        }
         let to = m
             .before
             .keys()
@@ -191,14 +200,22 @@ impl Cluster {
                 // term. A retained voter and the learner must both be up to date.
                 self.change_leader(p, &s, m).await?;
                 let s = self.caught_up(p, &d, m, &s, at.index).await?;
-                model::zones(self.spec.placement, &d.nodes, &m.after(), s.group == META)?;
-                let retained = m
+                model::zones(
+                    self.spec.placement,
+                    self.spec.voters,
+                    &d.nodes,
+                    &m.after(),
+                    s.group == META,
+                )?;
+                let needed_retained = m.before.len() / 2;
+                let caught_up_retained = m
                     .before
                     .keys()
                     .filter(|&&id| id != m.from && id != s.peer)
-                    .any(|id| s.matched.get(id).is_some_and(|v| *v >= at.index));
-                if !retained {
-                    return Err(wait("remaining voter behind the promotion barrier"));
+                    .filter(|id| s.matched.get(id).is_some_and(|v| *v >= at.index))
+                    .count();
+                if caught_up_retained < needed_retained {
+                    return Err(wait("remaining voters behind the promotion barrier"));
                 }
                 p.change_if(change(&[(m.to, Op::AddNode), (m.from, Op::RemoveNode)]), &s)
                     .await?;

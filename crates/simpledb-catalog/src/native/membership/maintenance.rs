@@ -21,7 +21,7 @@ pub struct Maintenance {
 pub struct Checkpoint {
     pub instance: Uuid,
     pub pod: Option<Pod>,
-    /// Group id -> ReadIndex held fixed while verifying all three voters.
+    /// Group id -> ReadIndex held fixed while verifying all configured voters.
     pub barriers: BTreeMap<u64, Position>,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

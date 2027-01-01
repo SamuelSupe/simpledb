@@ -20,7 +20,7 @@ pub struct Repair {
     pub group: u64,
     pub peer: u64,
     pub source: u64,
-    pub witnesses: [u64; 2],
+    pub witnesses: Vec<u64>,
     pub term: u64,
     pub leader: u64,
     pub meta_term: u64,
@@ -251,20 +251,19 @@ fn busy(s: &str) -> DbError {
 }
 pub fn zones(
     policy: Policy,
+    voters_count: usize,
     nodes: &BTreeMap<u64, Node>,
     peers: &BTreeMap<u64, u64>,
     meta: bool,
 ) -> DbResult<usize> {
+    if peers.len() != voters_count {
+        return Err(conflict("unexpected voter count for group"));
+    }
     let voters = peers
         .values()
         .map(|id| nodes.get(id).ok_or_else(|| conflict("unknown member")))
         .collect::<DbResult<Vec<_>>>()?;
-    policy.check(
-        voters
-            .try_into()
-            .map_err(|_| conflict("need exactly three voters"))?,
-        meta,
-    )
+    policy.check(&voters, meta)
 }
 
 impl Directory {
@@ -319,23 +318,11 @@ impl Directory {
                 nodes.insert(n.id, n.clone());
                 let mut check = spec.clone();
                 check.nodes = nodes.values().cloned().collect();
-                check.meta = self.placements[&META]
-                    .peers
-                    .values()
-                    .copied()
-                    .collect::<Vec<_>>()
-                    .try_into()
-                    .map_err(|_| conflict("invalid Meta voters"))?;
+                check.meta = self.placements[&META].peers.values().copied().collect();
                 for g in self.placements.values().filter(|p| p.group.id != META) {
-                    check.streams.insert(
-                        g.group.name.clone(),
-                        g.peers
-                            .values()
-                            .copied()
-                            .collect::<Vec<_>>()
-                            .try_into()
-                            .map_err(|_| conflict("invalid data voters"))?,
-                    );
+                    check
+                        .streams
+                        .insert(g.group.name.clone(), g.peers.values().copied().collect());
                 }
                 check.validate()?;
                 Phase::Joining
@@ -347,16 +334,25 @@ impl Directory {
                     return Err(busy("automatic repair paused"));
                 }
                 let p = self.placements.get(&f.group).ok_or(DbError::WriterFenced)?;
-                let voters = p
+                let target_voters = spec.voters;
+                let need_quorum = simpledb_common::native::quorum(target_voters);
+                let surviving = p
                     .peers
                     .iter()
                     .filter(|(peer, _)| **peer != f.peer)
                     .map(|(_, &n)| n)
                     .collect::<BTreeSet<_>>();
-                if p.peers.get(&f.peer) != Some(&f.source)
-                    || voters.len() != 2
-                    || voters != f.witnesses.into_iter().collect()
-                    || !p.peers.contains_key(&f.leader)
+                let witness_set = f.witnesses.iter().copied().collect::<BTreeSet<_>>();
+                if target_voters < 3
+                    || p.peers.len() != target_voters
+                    || p.peers.get(&f.peer) != Some(&f.source)
+                    || witness_set.len() != f.witnesses.len()
+                    || witness_set.len() < need_quorum
+                    || !witness_set.is_subset(&surviving)
+                    || !p
+                        .peers
+                        .get(&f.leader)
+                        .is_some_and(|n| witness_set.contains(n))
                     || f.leader == f.peer
                     || f.term == 0
                     || f.meta_term != at.term
@@ -365,14 +361,16 @@ impl Directory {
                     || f.observations < 3
                 {
                     return Err(conflict(
-                        "repair requires continuous failure, two remaining voters and a current M term",
+                        "repair requires continuous failure, a surviving quorum of witnesses and a current M term",
                     ));
                 }
                 Phase::Adding
             }
             Intent::Drain(id) => {
-                if !nodes.contains_key(id) || nodes.len() <= 3 {
-                    return Err(conflict("draining requires three other active hosts"));
+                if !nodes.contains_key(id) || nodes.len() <= spec.voters {
+                    return Err(conflict(
+                        "draining requires more active hosts than the configured voter count",
+                    ));
                 }
                 Phase::Draining
             }
@@ -407,7 +405,7 @@ impl Directory {
             let before = &self.placements[&group].peers;
             let bytes = r.bytes.get(&group).copied().unwrap_or(0).max(1 << 20);
             let mut choices = vec![];
-            let existing = zones(spec.placement, &nodes, before, group == META)?;
+            let existing = zones(spec.placement, spec.voters, &nodes, before, group == META)?;
             for (&from, &source) in before {
                 for &target in nodes.keys() {
                     if self.fleet.failed_stores.contains(&nodes[&target].store_id)
@@ -430,7 +428,9 @@ impl Directory {
                     }
                     let mut peers = before.clone();
                     peers.insert(from, target);
-                    let Ok(coverage) = zones(spec.placement, &nodes, &peers, group == META) else {
+                    let Ok(coverage) =
+                        zones(spec.placement, spec.voters, &nodes, &peers, group == META)
+                    else {
                         continue;
                     };
                     if let Intent::Balance(p) = &req.intent
@@ -766,7 +766,7 @@ impl Directory {
                 check(pos)?;
                 let m = cur.unwrap();
                 let peers = m.after();
-                zones(spec.placement, &self.nodes, &peers, m.group == META)?;
+                zones(spec.placement, spec.voters, &self.nodes, &peers, m.group == META)?;
                 self.placements.get_mut(&m.group).unwrap().peers = peers;
                 self.fleet.invalid_peers.insert((m.group, m.from));
                 self.fleet.control.verified_leaders.remove(&m.group);
@@ -904,7 +904,7 @@ mod tests {
             group: META,
             peer: 3,
             source: 3,
-            witnesses: [1, 2],
+            witnesses: vec![1, 2],
             term: at.term,
             leader: 1,
             meta_term: at.term,
@@ -930,11 +930,11 @@ mod tests {
         assert_eq!(j.reserved[&4], 1 << 20);
         for bad in [
             Repair {
-                witnesses: [1, 1],
+                witnesses: vec![1, 1],
                 ..f.clone()
             },
             Repair {
-                witnesses: [1, 3],
+                witnesses: vec![1, 3],
                 ..f.clone()
             },
             Repair {
@@ -1252,5 +1252,291 @@ mod tests {
             assert!(image.layout.fleet.current.is_none());
             assert_eq!(image.history[&id].phase, Phase::Degraded);
         }
+    }
+
+    fn sized_fixture(
+        voters: usize,
+        node_count: usize,
+        placement: Policy,
+        zone_fn: impl Fn(usize) -> Option<String>,
+    ) -> (ClusterSpec, Image, Position, Resources) {
+        let mut spec = ClusterSpec::parse(include_bytes!(
+            "../../../../deploy/native/cluster.example.json"
+        ))
+        .unwrap();
+        spec.voters = voters;
+        spec.placement = placement;
+        spec.nodes = (1..=node_count)
+            .map(|i| Node {
+                id: i as u64,
+                store_id: Uuid::new_v4(),
+                host: format!("db-{i}"),
+                zone: zone_fn(i),
+                sql: format!("http://127.0.0.1:{}", 19000 + i),
+                internal: format!("http://127.0.0.1:{}", 19100 + i),
+                peer_cert_sha256: None,
+                meta: true,
+                data: true,
+            })
+            .collect();
+        let initial_voters: Vec<u64> = (1..=voters as u64).collect();
+        spec.meta = initial_voters.clone();
+        spec.streams = BTreeMap::from([
+            ("ls-0".into(), initial_voters.clone()),
+            ("ls-1".into(), initial_voters),
+        ]);
+        spec.default_cell = "ls-0".into();
+        spec.validate().unwrap();
+        let at = Position {
+            group: spec.groups().next().unwrap().uuid,
+            index: 2,
+            term: 1,
+        };
+        let mut r = Recovery::new(&spec, Uuid::new_v4());
+        r.active = Some(simpledb_common::native::Published {
+            identity: spec.identity,
+            sequence: 1,
+            round: 1,
+            strict_delta: false,
+            through: Default::default(),
+            manifest: [1; 32],
+        });
+        let image = Image {
+            layout: Directory::initial(&spec, at),
+            history: Default::default(),
+            recovery: r,
+            admission: Default::default(),
+            objects: Default::default(),
+            buckets: vec![],
+        };
+        let res = Resources {
+            degraded: false,
+            free: (1..=node_count as u64)
+                .map(|id| (id, spec.dr.reserve_disk_bytes + (64 << 20)))
+                .collect(),
+            bytes: BTreeMap::new(),
+        };
+        (spec, image, at, res)
+    }
+
+    #[test]
+    fn single_voter_drain_repair_and_recovery_rules() {
+        // 1-node 1-voter cluster cannot drain its sole node.
+        let (spec_1, img_1, at_1, res_1) =
+            sized_fixture(1, 1, Policy::PreferZone, |i| Some(format!("z-{i}")));
+        let drain_1 = Request {
+            job: Uuid::new_v4(),
+            expected: img_1.layout.fleet.revision,
+            intent: Intent::Drain(1),
+        };
+        assert!(img_1.layout.plan(&spec_1, &drain_1, &res_1, at_1).is_err());
+
+        // 2-node 1-voter cluster CAN drain node 1 -> node 2 across all 3 groups (ls-0, ls-1, meta).
+        let (spec_2, mut img_2, at_2, res_2) =
+            sized_fixture(1, 2, Policy::PreferZone, |i| Some(format!("z-{i}")));
+        let drain_2 = Request {
+            job: Uuid::new_v4(),
+            expected: img_2.layout.fleet.revision,
+            intent: Intent::Drain(1),
+        };
+        let job = img_2.layout.plan(&spec_2, &drain_2, &res_2, at_2).unwrap();
+        assert_eq!(job.changes.len(), 3);
+        assert!(job.changes.iter().all(|m| m.source == 1 && m.target == 2));
+        assert_eq!(job.changes.last().unwrap().group, META);
+
+        // Automatic Repair is rejected for 1-voter clusters (no surviving quorum).
+        let repair_1 = Request {
+            job: Uuid::new_v4(),
+            expected: img_2.layout.fleet.revision,
+            intent: Intent::Repair(Repair {
+                group: META,
+                peer: 1,
+                source: 1,
+                witnesses: vec![],
+                term: at_2.term,
+                leader: 1,
+                meta_term: at_2.term,
+                elapsed_ms: spec_2.scheduling.offline_grace_ms,
+                observations: 3,
+                cause: Failure::Offline,
+            }),
+        };
+        assert!(img_2.layout.plan(&spec_2, &repair_1, &res_2, at_2).is_err());
+
+        // RecoveryOp::Ready accepts 1-voter placements when voter 1 applied bootstrap.
+        let ready_groups = img_2
+            .layout
+            .placements
+            .iter()
+            .map(|(&id, p)| {
+                (
+                    id,
+                    recovery::Prepared {
+                        position: Position {
+                            group: p.group.uuid,
+                            index: 2,
+                            term: 1,
+                        },
+                        applied: BTreeMap::from([(1, 2)]),
+                    },
+                )
+            })
+            .collect();
+        img_2
+            .recovery
+            .apply(&img_2.layout, at_2, recovery::RecoveryOp::Ready { groups: ready_groups })
+            .unwrap();
+        assert_eq!(img_2.recovery.ready, Some(at_2));
+    }
+
+    #[test]
+    fn five_voter_drain_repair_anti_quorum_zones_and_recovery_rules() {
+        // 5-node 5-voter cluster cannot drain without a 6th host.
+        let (spec_5, img_5, at_5, res_5) = sized_fixture(
+            5,
+            5,
+            Policy::RequireThreeZones,
+            |i| Some(format!("z-{}", ((i - 1) % 3) + 1)),
+        );
+        let drain_5 = Request {
+            job: Uuid::new_v4(),
+            expected: img_5.layout.fleet.revision,
+            intent: Intent::Drain(1),
+        };
+        assert!(img_5.layout.plan(&spec_5, &drain_5, &res_5, at_5).is_err());
+
+        // 6-node 5-voter cluster with zones [z1, z2, z3, z1, z2, z3]:
+        // Initial voters [1,2,3,4,5] have z1:2, z2:2, z3:1.
+        // Node 6 is in z3 -> draining node 1 (z1) gives z1:1, z2:2, z3:2 (valid anti-quorum!).
+        let (spec_6, mut img_6, at_6, res_6) = sized_fixture(
+            5,
+            6,
+            Policy::RequireThreeZones,
+            |i| Some(format!("z-{}", ((i - 1) % 3) + 1)),
+        );
+        let drain_6 = Request {
+            job: Uuid::new_v4(),
+            expected: img_6.layout.fleet.revision,
+            intent: Intent::Drain(1),
+        };
+        let drain_job = img_6.layout.plan(&spec_6, &drain_6, &res_6, at_6).unwrap();
+        assert_eq!(drain_job.changes.len(), 3);
+        assert!(drain_job.changes.iter().all(|m| m.source == 1 && m.target == 6));
+
+        // If node 6 were in z1 while replacing node 3 (z3), that would give z1:3, z2:2, z3:0 -> REJECTED!
+        let mut bad_zone_img = img_6.clone();
+        bad_zone_img.layout.nodes.get_mut(&6).unwrap().zone = Some("z-1".into());
+        let drain_3 = Request {
+            job: Uuid::new_v4(),
+            expected: bad_zone_img.layout.fleet.revision,
+            intent: Intent::Drain(3),
+        };
+        assert!(
+            bad_zone_img
+                .layout
+                .plan(&spec_6, &drain_3, &res_6, at_6)
+                .is_err(),
+            "5-voter evacuation placing 3 voters in one zone must be rejected under RequireThreeZones"
+        );
+
+        // Repair on 5-voter group:
+        // - 4 witnesses (1 node failed) -> OK
+        // - 3 witnesses (2 nodes failed simultaneously, still quorum=3) -> OK
+        // - 2 witnesses (< quorum 3) -> REJECTED
+        let mk_repair = |witnesses: Vec<u64>| Request {
+            job: Uuid::new_v4(),
+            expected: img_6.layout.fleet.revision,
+            intent: Intent::Repair(Repair {
+                group: META,
+                peer: 5,
+                source: 5,
+                witnesses,
+                term: at_6.term,
+                leader: 1,
+                meta_term: at_6.term,
+                elapsed_ms: spec_6.scheduling.offline_grace_ms,
+                observations: 3,
+                cause: Failure::Offline,
+            }),
+        };
+        let r4 = img_6
+            .layout
+            .plan(&spec_6, &mk_repair(vec![1, 2, 3, 4]), &res_6, at_6)
+            .unwrap();
+        assert_eq!(r4.changes[0].from, 5);
+        assert_eq!(r4.changes[0].target, 6);
+
+        let r3 = img_6
+            .layout
+            .plan(&spec_6, &mk_repair(vec![1, 2, 3]), &res_6, at_6)
+            .unwrap();
+        assert_eq!(r3.changes[0].target, 6);
+
+        assert!(
+            img_6
+                .layout
+                .plan(&spec_6, &mk_repair(vec![1, 2]), &res_6, at_6)
+                .is_err(),
+            "5-voter repair with only 2 witnesses (< quorum 3) must fail"
+        );
+        assert!(
+            img_6
+                .layout
+                .plan(&spec_6, &mk_repair(vec![1, 2, 2]), &res_6, at_6)
+                .is_err(),
+            "duplicate witnesses must fail"
+        );
+        assert!(
+            img_6
+                .layout
+                .plan(&spec_6, &mk_repair(vec![2, 3, 4]), &res_6, at_6)
+                .is_err(),
+            "witnesses missing leader 1 must fail"
+        );
+
+        // RecoveryOp::Ready requires all 5 voters to have applied bootstrap.
+        let ready_5 = |applied_ids: &[u64]| {
+            img_6
+                .layout
+                .placements
+                .iter()
+                .map(|(&id, p)| {
+                    (
+                        id,
+                        recovery::Prepared {
+                            position: Position {
+                                group: p.group.uuid,
+                                index: 2,
+                                term: 1,
+                            },
+                            applied: applied_ids.iter().map(|&v| (v, 2)).collect(),
+                        },
+                    )
+                })
+                .collect()
+        };
+        assert!(
+            img_6
+                .recovery
+                .apply(
+                    &img_6.layout,
+                    at_6,
+                    recovery::RecoveryOp::Ready {
+                        groups: ready_5(&[1, 2, 3, 4]),
+                    },
+                )
+                .is_err()
+        );
+        img_6
+            .recovery
+            .apply(
+                &img_6.layout,
+                at_6,
+                recovery::RecoveryOp::Ready {
+                    groups: ready_5(&[1, 2, 3, 4, 5]),
+                },
+            )
+            .unwrap();
+        assert_eq!(img_6.recovery.ready, Some(at_6));
     }
 }

@@ -57,7 +57,7 @@ impl Cluster {
                     && p.peers.get(&s.peer) == Some(&info.node)
                     && s.fault.is_none()
                     && s.leader != 0
-                    && s.voters.len() == 3
+                    && s.voters.len() == p.peers.len()
                     && s.outgoing.is_empty()
                     && s.learners.is_empty()
                     && s.voters.iter().all(|v| p.peers.contains_key(v))
@@ -69,11 +69,15 @@ impl Cluster {
                 }
             }
         }
-        r.degraded = d.placements.keys().any(|id| healthy.get(id) != Some(&3));
+        r.degraded = d
+            .placements
+            .iter()
+            .any(|(id, p)| healthy.get(id).copied().unwrap_or_default() != p.peers.len());
         if joining
-            && d.placements
-                .keys()
-                .any(|id| healthy.get(id).copied().unwrap_or_default() < 2)
+            && d.placements.iter().any(|(id, p)| {
+                healthy.get(id).copied().unwrap_or_default()
+                    < simpledb_common::native::quorum(p.peers.len())
+            })
         {
             return Err(wait("joining while a group lacks a confirmed majority"));
         }
