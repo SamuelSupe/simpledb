@@ -559,10 +559,11 @@ impl Store {
                 data_ops.push(op);
             }
         }
-        // Overlay staged table schemas from `entries` (preserving existing `PartitionSpec`) so
-        // `CREATE [UNIQUE | INVERTED] INDEX` backfills and `ALTER TABLE` rewrites route newly
-        // added co-located local index entries to their owning partition shards instead of
-        // `default_group` (while `Delete` ops continue routing via the pre-DDL schema in `ctx.cat`).
+        // Collect any raw staged `tbl/` schemas with embedded `PartitionSpec` before `entries`
+        // moves into `ctx.cat.change(...)` (covering non-draft partitioned DDL), and then overlay
+        // finalized `GlobalTableMeta` schemas produced by `ctx.cat.change(...)` (covering
+        // `CREATE TABLE ... PARTITION BY ... AS SELECT ...` via `Draft::complete`,
+        // `CREATE [UNIQUE | INVERTED] INDEX` backfills, and `ALTER TABLE` rewrites).
         let mut staged_schemas: std::collections::HashMap<(u64, u32), simpledb_catalog::TableSchema> =
             std::collections::HashMap::new();
         if !data_ops.is_empty() {
@@ -575,35 +576,23 @@ impl Store {
                     && let Some(tid) = codec::extract_tenant_id(key)
                     && let Ok(mut ts) =
                         serde_json::from_slice::<simpledb_catalog::TableSchema>(value)
-                    && let Some(existing) = ctx.cat.by_id.get(&(tid, ts.table_id))
                 {
-                    if ts.partition.is_none() {
+                    if ts.partition.is_none()
+                        && let Some(existing) = ctx.cat.by_id.get(&(tid, ts.table_id))
+                    {
                         ts.partition = existing.schema.partition.clone();
                     }
-                    staged_schemas.insert((tid, ts.table_id), ts);
+                    if ts.partition.is_some() {
+                        staged_schemas.insert((tid, ts.table_id), ts);
+                    }
                 }
             }
-        }
-        let mut rows = Changes::new();
-        for op in data_ops {
-            let gid = if matches!(op, WriteOp::Put { .. })
-                && let Some((tid, tbl, _)) = codec::extract_data_table_and_write_ts(op.key())
-                && let Some(staged) = staged_schemas.get(&(tid, tbl))
-            {
-                match route_partitioned_data_key(&self.tx.cluster.spec, staged, op.key())? {
-                    Some(g) => g,
-                    None => 2 + u64::from(tbl) % self.cells.len() as u64,
-                }
-            } else {
-                self.route(&ctx.cat, op.key())?
-            };
-            rows.entry(gid).or_default().push(op);
         }
         // A newly elected D leader conservatively restores its durable read
         // reservation. Advance past what it actually observed, never past the
         // next unused reservation merely because another DDL ran.
         let mut floor = ctx.snap.ts;
-        if !rows.is_empty() {
+        if !data_ops.is_empty() {
             for shard in ctx.all().await? {
                 floor = floor.max(shard.observed);
             }
@@ -625,7 +614,8 @@ impl Store {
         let mut change = ctx
             .cat
             .change(entries, ts, &self.cells, f.draft.lock().take())?;
-        if !rows.is_empty() {
+        let mut rows = Changes::new();
+        if !data_ops.is_empty() {
             let Change::Schema {
                 expected,
                 definitions,
@@ -633,6 +623,48 @@ impl Store {
             else {
                 return Err(stale());
             };
+            #[derive(serde::Deserialize)]
+            struct StagedEntry {
+                key: Bytes,
+                _versions: Vec<(u64, Option<Bytes>)>,
+                logical: Option<Vec<u8>>,
+            }
+            for raw_entry in definitions.0.values().flatten() {
+                if let Ok(entry) = bincode::deserialize::<StagedEntry>(raw_entry)
+                    && entry.key.get(10..14) == Some(b"tbl/")
+                    && let Some(logical) = entry.logical.as_deref()
+                {
+                    let latest_meta: Option<simpledb_catalog::GlobalTableMeta> =
+                        if logical.first() == Some(&b'{') {
+                            serde_json::from_slice(logical).ok()
+                        } else {
+                            serde_json::from_slice::<
+                                Vec<(u64, Option<simpledb_catalog::GlobalTableMeta>)>,
+                            >(logical)
+                            .ok()
+                            .and_then(|hist| hist.into_iter().next_back().and_then(|(_, m)| m))
+                        };
+                    if let Some(meta) = latest_meta
+                        && meta.schema.partition.is_some()
+                    {
+                        staged_schemas.insert((meta.tenant_id, meta.schema.table_id), meta.schema);
+                    }
+                }
+            }
+            for op in data_ops {
+                let gid = if matches!(op, WriteOp::Put { .. })
+                    && let Some((tid, tbl, _)) = codec::extract_data_table_and_write_ts(op.key())
+                    && let Some(staged) = staged_schemas.get(&(tid, tbl))
+                {
+                    match route_partitioned_data_key(&self.tx.cluster.spec, staged, op.key())? {
+                        Some(g) => g,
+                        None => 2 + u64::from(tbl) % self.cells.len() as u64,
+                    }
+                } else {
+                    self.route(&ctx.cat, op.key())?
+                };
+                rows.entry(gid).or_default().push(op);
+            }
             let parts = rows
                 .iter()
                 .map(|(id, ops)| Ok((*id, Rewrite::digest(ops)?)))

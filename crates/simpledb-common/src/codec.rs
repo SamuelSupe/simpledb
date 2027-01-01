@@ -1092,7 +1092,7 @@ enum PatchedCell<'a> {
     Null,
     Int64(i64),
     Ref(&'a Datum),
-    WideDec(String),
+    WideDec(String, &'a Datum),
 }
 
 impl<'a> PatchedCell<'a> {
@@ -1101,7 +1101,7 @@ impl<'a> PatchedCell<'a> {
         match d {
             Datum::Null => Self::Null,
             Datum::Int64(v) => Self::Int64(*v),
-            Datum::WideDecimal(w) => Self::WideDec(w.to_plain_string()),
+            Datum::WideDecimal(w) => Self::WideDec(w.to_plain_string(), d),
             other => Self::Ref(other),
         }
     }
@@ -1112,7 +1112,7 @@ impl<'a> PatchedCell<'a> {
             Self::Initial => orig_len,
             Self::Null => 1,
             Self::Int64(_) => 9,
-            Self::WideDec(s) => 5 + s.len(),
+            Self::WideDec(s, _) => 5 + s.len(),
             Self::Ref(d) => match d {
                 Datum::Null => 1,
                 Datum::Bool(_) => 2,
@@ -1141,7 +1141,7 @@ impl<'a> PatchedCell<'a> {
                 out.put_u8(CELL_INT64);
                 out.put_i64_le(*v);
             }
-            Self::WideDec(s) => {
+            Self::WideDec(s, _) => {
                 out.put_u8(CELL_WIDE_DECIMAL);
                 out.put_u32_le(s.len() as u32);
                 out.put_slice(s.as_bytes());
@@ -1159,7 +1159,7 @@ impl<'a> PatchedCell<'a> {
                 dst[0] = CELL_INT64;
                 dst[1..9].copy_from_slice(&v.to_le_bytes());
             }
-            Self::WideDec(s) => {
+            Self::WideDec(s, _) => {
                 dst[0] = CELL_WIDE_DECIMAL;
                 dst[1..5].copy_from_slice(&(s.len() as u32).to_le_bytes());
                 dst[5..].copy_from_slice(s.as_bytes());
@@ -1239,6 +1239,130 @@ struct TouchedCol<'a> {
     state: PatchedCell<'a>,
 }
 
+fn decode_inline_cell(cell: &[u8]) -> DbResult<Datum> {
+    let mut pos = 0usize;
+    let tag = take(cell, &mut pos, 1)?[0];
+    let datum = match tag {
+        CELL_NULL => Datum::Null,
+        CELL_BOOL => Datum::Bool(take(cell, &mut pos, 1)?[0] != 0),
+        CELL_INT64 => Datum::Int64(rd_le!(cell, &mut pos, i64)),
+        CELL_FLOAT64 => Datum::Float64(rd_le!(cell, &mut pos, f64)),
+        CELL_UINT64 => Datum::UInt64(rd_le!(cell, &mut pos, u64)),
+        CELL_DATE => Datum::Date(rd_le!(cell, &mut pos, i32)),
+        CELL_TIMESTAMP => Datum::Timestamp(rd_le!(cell, &mut pos, i64)),
+        CELL_TIME => Datum::Time(rd_le!(cell, &mut pos, i64)),
+        CELL_ENUM => {
+            let (_, p) = take_lp(cell, &mut pos)?;
+            let lbl = p
+                .get(2..)
+                .and_then(|s| std::str::from_utf8(s).ok())
+                .ok_or_else(|| cor("invalid ENUM payload"))?;
+            Datum::Enum(u16::from_le_bytes(p[..2].try_into().unwrap()), lbl.into())
+        }
+        CELL_WIDE_DECIMAL => {
+            let s = take_s(cell, &mut pos).map_err(|_| cor("invalid wide decimal"))?;
+            let digits = s.bytes().filter(u8::is_ascii_digit).count();
+            ensure!(
+                !s.is_empty()
+                    && s.len() <= 512
+                    && digits > 0
+                    && digits <= 65
+                    && !s.contains(['e', 'E'])
+                    => cor("invalid wide decimal")
+            );
+            Datum::WideDecimal(Box::new(s.parse().map_err(|_| cor("invalid wide decimal"))?))
+        }
+        CELL_DECIMAL => {
+            let b: [u8; 16] = take(cell, &mut pos, 16)?.try_into().unwrap();
+            let ok = b[0] == 0 && b[1] == 0 && b[2] <= 28 && (b[3] & 0x7f) == 0;
+            ensure!(ok => cor("invalid decimal payload in row"));
+            Datum::Decimal(Decimal::deserialize(b))
+        }
+        CELL_STRING => Datum::String(take_s(cell, &mut pos)?.into()),
+        CELL_BYTES => {
+            let (_, s) = take_lp(cell, &mut pos)?;
+            Datum::Bytes(Bytes::copy_from_slice(s))
+        }
+        CELL_JSONB_INLINE => {
+            let (_, s) = take_lp(cell, &mut pos)?;
+            Datum::Jsonb(Jsonb::from_bytes(Bytes::copy_from_slice(s))?)
+        }
+        o => return Err(DbError::Corruption(format!("unknown row cell tag {o}"))),
+    };
+    ensure!(pos == cell.len() => cor("trailing bytes in row cell"));
+    Ok(datum)
+}
+
+/// Compare a single touched cell's original raw slice against its patched `PatchedCell` state
+/// using exact `Datum::eq` (`cmp_total`) semantics without decoding any untouched columns.
+fn touched_cell_changed(orig: &[u8], state: &PatchedCell<'_>) -> DbResult<bool> {
+    let orig_tag = orig[0];
+    match (state, orig_tag) {
+        (PatchedCell::Initial, _) => Ok(false),
+        (PatchedCell::Null, CELL_NULL) => Ok(false),
+        (PatchedCell::Null, _) | (_, CELL_NULL) => Ok(true),
+        (PatchedCell::Int64(v), CELL_INT64) => {
+            Ok(i64::from_le_bytes(orig[1..9].try_into().unwrap()) != *v)
+        }
+        (PatchedCell::Ref(Datum::Bool(b)), CELL_BOOL) => Ok((orig[1] != 0) != *b),
+        (PatchedCell::Ref(Datum::UInt64(u)), CELL_UINT64) => {
+            Ok(u64::from_le_bytes(orig[1..9].try_into().unwrap()) != *u)
+        }
+        (PatchedCell::Ref(Datum::Date(d)), CELL_DATE) => {
+            Ok(i32::from_le_bytes(orig[1..5].try_into().unwrap()) != *d)
+        }
+        (PatchedCell::Ref(Datum::Timestamp(ts)), CELL_TIMESTAMP) => {
+            Ok(i64::from_le_bytes(orig[1..9].try_into().unwrap()) != *ts)
+        }
+        (PatchedCell::Ref(Datum::Time(tm)), CELL_TIME) => {
+            Ok(i64::from_le_bytes(orig[1..9].try_into().unwrap()) != *tm)
+        }
+        (PatchedCell::Ref(Datum::String(s)), CELL_STRING) => Ok(&orig[5..] != s.as_bytes()),
+        (PatchedCell::Ref(Datum::Bytes(b)), CELL_BYTES) => Ok(&orig[5..] != b.as_ref()),
+        (PatchedCell::Ref(Datum::Float64(f)), CELL_FLOAT64) => {
+            let old = f64::from_le_bytes(orig[1..9].try_into().unwrap());
+            Ok(Datum::Float64(old) != Datum::Float64(*f))
+        }
+        (PatchedCell::Ref(Datum::Decimal(d)), CELL_DECIMAL) => {
+            let b: [u8; 16] = orig[1..17].try_into().unwrap();
+            let ok = b[0] == 0 && b[1] == 0 && b[2] <= 28 && (b[3] & 0x7f) == 0;
+            ensure!(ok => cor("invalid decimal payload in row"));
+            Ok(Datum::Decimal(Decimal::deserialize(b)) != Datum::Decimal(*d))
+        }
+        (PatchedCell::Ref(Datum::Jsonb(j)), CELL_JSONB_INLINE) => {
+            if &orig[5..] == j.as_bytes().as_ref() {
+                Ok(false)
+            } else {
+                let old = Jsonb::from_bytes(Bytes::copy_from_slice(&orig[5..]))?;
+                Ok(Datum::Jsonb(old) != Datum::Jsonb(j.clone()))
+            }
+        }
+        (PatchedCell::Ref(Datum::Enum(r, l)), CELL_ENUM) => {
+            if orig[5..7] == r.to_le_bytes() && &orig[7..] == l.as_bytes() {
+                Ok(false)
+            } else {
+                Ok(decode_inline_cell(orig)? != Datum::Enum(*r, l.clone()))
+            }
+        }
+        (PatchedCell::WideDec(s, d), CELL_WIDE_DECIMAL) => {
+            if &orig[5..] == s.as_bytes() {
+                Ok(false)
+            } else {
+                Ok(&decode_inline_cell(orig)? != *d)
+            }
+        }
+        _ => {
+            let old = decode_inline_cell(orig)?;
+            Ok(match state {
+                PatchedCell::Initial => false,
+                PatchedCell::Null => old != Datum::Null,
+                PatchedCell::Int64(v) => old != Datum::Int64(*v),
+                PatchedCell::WideDec(_, d) | PatchedCell::Ref(d) => &old != *d,
+            })
+        }
+    }
+}
+
 /// Apply `patches` directly to an encoded row payload via single-pass raw-byte splicing
 /// without decoding untouched columns into `Vec<StoredCell>` / `Vec<Datum>`.
 ///
@@ -1252,8 +1376,20 @@ struct TouchedCol<'a> {
 ///   exact `NotNullViolation`/`DataOutOfRange` errors, untouched `CELL_JSONB_BLOB_REF` spans,
 ///   and `Ok(None)` fallback for short legacy rows or touched `BlobRef`/unexpected tags.
 pub fn patch_encoded_row(raw: &[u8], expected_cols: usize, patches: &[RowColPatch]) -> DbResult<Option<Bytes>> {
+    Ok(patch_encoded_row_with_changed(raw, expected_cols, patches)?.map(|(b, _)| b))
+}
+
+/// Like [`patch_encoded_row`], and also returns a boolean `changed` matching exact `Datum::eq`
+/// (`old_row != new_row`) semantics across all touched cells (handling `-0.0 == 0.0`,
+/// `Decimal`/`WideDecimal` scale equivalence, and semantic `Jsonb` equality without decoding
+/// untouched columns).
+pub fn patch_encoded_row_with_changed(
+    raw: &[u8],
+    expected_cols: usize,
+    patches: &[RowColPatch],
+) -> DbResult<Option<(Bytes, bool)>> {
     if patches.is_empty() {
-        return Ok(Some(Bytes::copy_from_slice(raw)));
+        return Ok(Some((Bytes::copy_from_slice(raw), false)));
     }
     let mut pos = 0usize;
     let count = rd_le!(raw, &mut pos, u16) as usize;
@@ -1323,7 +1459,7 @@ pub fn patch_encoded_row(raw: &[u8], expected_cols: usize, patches: &[RowColPatc
                     PatchedCell::Int64(v) => Some(*v),
                     PatchedCell::Ref(Datum::Null) => None,
                     PatchedCell::Ref(Datum::Int64(v)) => Some(*v),
-                    PatchedCell::Ref(_) | PatchedCell::WideDec(_) => return Ok(None),
+                    PatchedCell::Ref(_) | PatchedCell::WideDec(_, _) => return Ok(None),
                 };
                 match cur_opt {
                     None => {
@@ -1351,6 +1487,14 @@ pub fn patch_encoded_row(raw: &[u8], expected_cols: usize, patches: &[RowColPatc
         }
     }
 
+    // Compute exact semantic `old_row != new_row` across touched cells only.
+    let mut any_changed = false;
+    for t in &touched {
+        if !any_changed && touched_cell_changed(&raw[t.cell_start..t.cell_end], &t.state)? {
+            any_changed = true;
+        }
+    }
+
     // Fast path A: all touched cells keep identical byte width -> in-place overwrite into 1 copy.
     let mut all_same_size = true;
     let mut total_len = raw.len();
@@ -1367,7 +1511,7 @@ pub fn patch_encoded_row(raw: &[u8], expected_cols: usize, patches: &[RowColPatc
         for t in &touched {
             t.state.write_in_place(&mut out[t.cell_start..t.cell_end]);
         }
-        return Ok(Some(out.freeze()));
+        return Ok(Some((out.freeze(), any_changed)));
     }
 
     // Fast path B: single exact-capacity raw-byte splice without decoding any untouched columns.
@@ -1380,7 +1524,7 @@ pub fn patch_encoded_row(raw: &[u8], expected_cols: usize, patches: &[RowColPatc
     }
     out.put_slice(&raw[cursor..]);
     debug_assert_eq!(out.len(), total_len);
-    Ok(Some(out.freeze()))
+    Ok(Some((out.freeze(), any_changed)))
 }
 
 // ---------------------------------------------------------------------------
@@ -2336,5 +2480,31 @@ mod patch_row_tests {
             patch_encoded_row(&raw, cells.len(), &set_null_then_delta),
             Err(DbError::NotNullViolation(_))
         ));
+
+        // 5. Semantic `changed` detection matches `Datum::eq` (no false positive on -0.0==0.0,
+        //    Decimal/WideDecimal scale differences, or semantic Jsonb 1 == 1.0)
+        let sem_cells = vec![
+            StoredCell::Inline(Datum::Float64(-0.0)),
+            StoredCell::Inline(Datum::Decimal(Decimal::new(10, 1))), // 1.0
+            StoredCell::Inline(Datum::WideDecimal(Box::new("100000000000000000000000000000.0".parse().unwrap()))),
+            StoredCell::Inline(Datum::Jsonb(Jsonb::from_json_str("1").unwrap())),
+        ];
+        let sem_raw = try_encode_row_cells(&sem_cells).unwrap();
+        let noop_sem = vec![
+            RowColPatch::SetDatum { col_idx: 0, value: Datum::Float64(0.0) },
+            RowColPatch::SetDatum { col_idx: 1, value: Datum::Decimal(Decimal::new(100, 2)) }, // 1.00
+            RowColPatch::SetDatum { col_idx: 2, value: Datum::WideDecimal(Box::new("100000000000000000000000000000.00".parse().unwrap())) },
+            RowColPatch::SetDatum { col_idx: 3, value: Datum::Jsonb(Jsonb::from_json_str("1.0").unwrap()) },
+        ];
+        let (sem_bytes, sem_changed) =
+            patch_encoded_row_with_changed(&sem_raw, sem_cells.len(), &noop_sem).unwrap().unwrap();
+        assert_ne!(sem_bytes.as_ref(), sem_raw.as_ref(), "raw bytes differ across representations");
+        assert!(!sem_changed, "semantically equal Datum representations must report changed=false");
+        assert_eq!(sem_bytes, ref_apply(&sem_cells, &noop_sem));
+
+        let real_sem = vec![RowColPatch::SetDatum { col_idx: 1, value: Datum::Decimal(Decimal::new(105, 2)) }];
+        let (_, real_changed) =
+            patch_encoded_row_with_changed(&sem_raw, sem_cells.len(), &real_sem).unwrap().unwrap();
+        assert!(real_changed);
     }
 }

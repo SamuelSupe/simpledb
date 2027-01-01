@@ -394,7 +394,7 @@ proptest! {
     ) {
         use simpledb_common::codec::{
             RowColPatch, StoredCell, decode_row_cells, encode_row_inline_datums,
-            patch_encoded_row, try_encode_row_cells,
+            patch_encoded_row_with_changed, try_encode_row_cells,
         };
         let n = row.len();
         let encoded = encode_row_inline_datums(&row);
@@ -418,8 +418,9 @@ proptest! {
             .collect();
 
         // Reference oracle via full decode_row_cells + mutate + try_encode_row_cells.
-        let mut cells = decode_row_cells(&encoded).unwrap();
-        let mut expected: Result<Option<Bytes>, bool> = Ok(None);
+        let orig_cells = decode_row_cells(&encoded).unwrap();
+        let mut cells = orig_cells.clone();
+        let mut expected: Result<Option<(Bytes, bool)>, bool> = Ok(None);
         let mut failed_or_fallback = false;
         for p in &patches {
             match p {
@@ -458,13 +459,17 @@ proptest! {
             }
         }
         if !failed_or_fallback {
-            expected = Ok(Some(try_encode_row_cells(&cells).unwrap()));
+            let exp_changed = orig_cells.iter().zip(&cells).any(|(a, b)| match (a, b) {
+                (StoredCell::Inline(da), StoredCell::Inline(db)) => da != db,
+                _ => true,
+            });
+            expected = Ok(Some((try_encode_row_cells(&cells).unwrap(), exp_changed)));
         }
 
-        let got = patch_encoded_row(&encoded, n, &patches);
+        let got = patch_encoded_row_with_changed(&encoded, n, &patches);
         match (got, expected) {
             (Err(_), Err(true)) => {}
-            (Ok(g), Ok(e)) => prop_assert_eq!(g, e, "raw-byte splice must match full decode+encode byte-for-byte"),
+            (Ok(g), Ok(e)) => prop_assert_eq!(g, e, "raw-byte splice & semantic changed flag must match full decode+encode"),
             (g, e) => prop_assert!(false, "outcome mismatch: got={g:?}, expected={e:?}"),
         }
     }

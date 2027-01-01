@@ -612,23 +612,31 @@ impl SqlEngine {
                         self.check_writable(t)?;
                         let rid = opts.tx_receipt_id.as_deref().unwrap_or("");
                         let stmt_micros = chrono::Utc::now().timestamp_micros();
-                        if let Some(out) = crate::qos::CURRENT_DATABASE
-                            .scope(
-                                db.to_owned(),
-                                crate::qos::STATEMENT_MICROS.scope(
-                                    stmt_micros,
-                                    Box::pin(ex::fast_write::try_execute_fast_batch_insert_direct(
-                                        &batch,
-                                        e,
-                                        &self.cat,
-                                        t,
-                                        db,
-                                        rid,
-                                        opts.min_lsn.unwrap_or(0),
-                                    )),
+                        let ectx = self.expr_ctx(t, active_session_id(None));
+                        if let Some(out) = crate::mysql_funcs::scope_stmt_rand(
+                            EXPR_SESSION_CTX.scope(
+                                ectx,
+                                crate::qos::CURRENT_DATABASE.scope(
+                                    db.to_owned(),
+                                    crate::qos::STATEMENT_MICROS.scope(
+                                        stmt_micros,
+                                        crate::session::scope_dml_write(
+                                            true,
+                                            Box::pin(ex::fast_write::try_execute_fast_batch_insert_direct(
+                                                &batch,
+                                                e,
+                                                &self.cat,
+                                                t,
+                                                db,
+                                                rid,
+                                                opts.min_lsn.unwrap_or(0),
+                                            )),
+                                        ),
+                                    ),
                                 ),
-                            )
-                            .await?
+                            ),
+                        )
+                        .await?
                         {
                             return Ok(Some(out));
                         }
@@ -671,15 +679,23 @@ impl SqlEngine {
                             active_queries: Some(&self.active_queries), statement_stats: self.statement_stats.get(),
                             active_txns: self.txn.active_txn_count(), plan_cache_stats: (pc_hits, pc_misses),
                         };
-                        let res = crate::mysql_funcs::scope_stmt_rand(crate::qos::CURRENT_DATABASE
-                            .scope(
-                                db.to_owned(),
-                                crate::qos::STATEMENT_MICROS.scope(
-                                    qos.statement_micros,
-                                    Box::pin(ex::fast_write::execute_fast_batch_insert(&ctx, &mut tx, &batch)),
+                        let ectx = self.expr_ctx(t, active_session_id(None));
+                        let res = crate::mysql_funcs::scope_stmt_rand(
+                            EXPR_SESSION_CTX.scope(
+                                ectx,
+                                crate::qos::CURRENT_DATABASE.scope(
+                                    db.to_owned(),
+                                    crate::qos::STATEMENT_MICROS.scope(
+                                        qos.statement_micros,
+                                        crate::session::scope_dml_write(
+                                            true,
+                                            Box::pin(ex::fast_write::execute_fast_batch_insert(&ctx, &mut tx, &batch)),
+                                        ),
+                                    ),
                                 ),
-                            ))
-                            .await;
+                            ),
+                        )
+                        .await;
                         tx.clear_statement_snapshot();
                         match res {
                             Ok(Some(mut out)) => {

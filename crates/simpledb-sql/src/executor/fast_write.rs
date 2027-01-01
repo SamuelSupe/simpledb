@@ -608,19 +608,6 @@ fn update_touches_unique_index(
         || untouched_on_update.iter().any(|&ci| touches(ci))
 }
 
-/// True iff raw byte equality of the patched cell is 1-to-1 with `Datum::eq` (used when checking
-/// `after_explicit != raw` to decide whether `ON UPDATE CURRENT_TIMESTAMP` must fire).
-#[inline]
-fn patch_has_exact_byte_eq(p: &simpledb_common::codec::RowColPatch) -> bool {
-    match p {
-        simpledb_common::codec::RowColPatch::IntDelta { .. } => true,
-        simpledb_common::codec::RowColPatch::SetDatum { value, .. } => !matches!(
-            value,
-            D::Float64(_) | D::Decimal(_) | D::WideDecimal(_) | D::Jsonb(_)
-        ),
-    }
-}
-
 /// True iff `explicit_patches` is mathematically guaranteed to change any existing row (or error),
 /// allowing leader-side `FastWriteOp::AtomicUpdate` to unconditionally inject `on_update` timestamps.
 fn patches_guarantee_row_change(patches: &[simpledb_common::codec::RowColPatch]) -> bool {
@@ -877,31 +864,30 @@ fn build_inplace_patches(
             }
         }
     }
-    if !untouched_on_update.is_empty() && !patches.iter().all(patch_has_exact_byte_eq) {
-        return None;
-    }
     Some(patches)
 }
 
 /// Apply `explicit_patches` via zero-decode raw-byte splicing, then splice any untouched
-/// `ON UPDATE CURRENT_TIMESTAMP(fsp)` columns iff the row actually changed (`after_explicit != raw`).
+/// `ON UPDATE CURRENT_TIMESTAMP(fsp)` columns iff the row semantically changed (`Datum::eq`),
+/// returning `(patched_bytes, changed)`.
 fn apply_inplace_patches_with_on_update(
     raw: &[u8],
     schema: &Schema,
     explicit_patches: &[simpledb_common::codec::RowColPatch],
     untouched_on_update: &[usize],
     stmt_micros: i64,
-) -> Res<Option<Bytes>> {
-    let Some(after_explicit) = simpledb_common::codec::patch_encoded_row(
-        raw,
-        schema.columns.len(),
-        explicit_patches,
-    )?
+) -> Res<Option<(Bytes, bool)>> {
+    let Some((after_explicit, explicit_changed)) =
+        simpledb_common::codec::patch_encoded_row_with_changed(
+            raw,
+            schema.columns.len(),
+            explicit_patches,
+        )?
     else {
         return Ok(None);
     };
-    if untouched_on_update.is_empty() || after_explicit.as_ref() == raw {
-        return Ok(Some(after_explicit));
+    if untouched_on_update.is_empty() || !explicit_changed {
+        return Ok(Some((after_explicit, explicit_changed)));
     }
     let on_upd_patches: Vec<simpledb_common::codec::RowColPatch> = untouched_on_update
         .iter()
@@ -910,11 +896,12 @@ fn apply_inplace_patches_with_on_update(
             value: eval_on_update_ts(&schema.columns[ci], stmt_micros),
         })
         .collect();
-    simpledb_common::codec::patch_encoded_row(
+    Ok(simpledb_common::codec::patch_encoded_row(
         &after_explicit,
         schema.columns.len(),
         &on_upd_patches,
-    )
+    )?
+    .map(|final_bytes| (final_bytes, true)))
 }
 
 fn apply_resolved_assigns(
@@ -1140,14 +1127,14 @@ pub(crate) async fn execute_fast_write(
                         ctx.notify_table_write(&schema, 0);
                         return Ok(Some(Out::affected(0, None, tx.read_ts)));
                     };
-                    if let Some(new_bytes) = apply_inplace_patches_with_on_update(
+                    if let Some((new_bytes, row_changed)) = apply_inplace_patches_with_on_update(
                         &raw,
                         &schema,
                         &patches,
                         &untouched_on_update,
                         ctx.qos.statement_micros,
                     )? {
-                        let changed = u64::from(new_bytes != raw);
+                        let changed = u64::from(row_changed);
                         let d = new_bytes.len().saturating_sub(raw.len()) as u64;
                         if d > 0 { ctx.check_storage_quota(d)?; }
                         ctx.put(tx, rk, new_bytes).await?;
@@ -1402,7 +1389,7 @@ pub(crate) async fn try_execute_fast_single_write_standalone(
     let stmt_micros = crate::qos::STATEMENT_MICROS
         .try_with(|m| *m)
         .unwrap_or_else(|_| chrono::Utc::now().timestamp_micros());
-    let Some(patched) = apply_inplace_patches_with_on_update(
+    let Some((patched, row_changed)) = apply_inplace_patches_with_on_update(
         &raw,
         &schema,
         &patches,
@@ -1412,7 +1399,7 @@ pub(crate) async fn try_execute_fast_single_write_standalone(
     else {
         return Ok(None);
     };
-    let changed = u64::from(patched != raw);
+    let changed = u64::from(row_changed);
     let delta = patched.len().saturating_sub(raw.len()) as u64;
     if delta > 0 && engine.tenant_storage_bytes(tid).saturating_add(delta) >= max_bytes {
         return Ok(None);

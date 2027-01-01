@@ -2287,5 +2287,156 @@ async fn fast_write_business_tables_autoinc_on_update_and_unique_indexes() {
         .is_empty()
     );
 
+    // 7. FastBatchInsert task-local scopes: strict ERROR_FOR_DIVISION_BY_ZERO on STORED generated
+    //    cols & dynamic DEFAULTs, plus EXPR_SESSION_CTX (USER/CURRENT_USER/CONNECTION_ID) & RAND().
+    run_s("SET SESSION sql_mode = 'STRICT_TRANS_TABLES,ERROR_FOR_DIVISION_BY_ZERO'", &[])
+        .await
+        .unwrap();
+    run_s(
+        "CREATE TABLE fast_batch_gen ( \
+            id INT PRIMARY KEY, \
+            a INT NOT NULL, \
+            b INT NOT NULL, \
+            q DECIMAL(10, 2) GENERATED ALWAYS AS (a / b) STORED \
+        )",
+        &[],
+    )
+    .await
+    .unwrap();
+    let gen_div_err = run_s(
+        "INSERT INTO fast_batch_gen (id, a, b) VALUES (1, 10, 2), (2, 10, 0)",
+        &[],
+    )
+    .await;
+    assert!(
+        matches!(gen_div_err, Err(DbError::DivisionByZero)),
+        "FastBatchInsert with STORED generated col must honor strict ERROR_FOR_DIVISION_BY_ZERO, got {gen_div_err:?}"
+    );
+    run_s(
+        "CREATE TABLE fast_batch_def_div (id INT PRIMARY KEY, v DECIMAL(10, 2) DEFAULT (1 / 0))",
+        &[],
+    )
+    .await
+    .unwrap();
+    let def_div_err = run_s("INSERT INTO fast_batch_def_div (id) VALUES (1), (2)", &[]).await;
+    assert!(
+        matches!(def_div_err, Err(DbError::DivisionByZero)),
+        "FastBatchInsert with DEFAULT (1/0) must honor strict ERROR_FOR_DIVISION_BY_ZERO, got {def_div_err:?}"
+    );
+
+    run_s(
+        "CREATE TABLE fast_batch_ctx ( \
+            id INT PRIMARY KEY, \
+            who VARCHAR(64) DEFAULT (USER()), \
+            cu VARCHAR(64) DEFAULT (CURRENT_USER()), \
+            cid BIGINT DEFAULT (CONNECTION_ID()), \
+            r DOUBLE DEFAULT (RAND()) \
+        )",
+        &[],
+    )
+    .await
+    .unwrap();
+    let expected_ctx = run_s("SELECT USER(), CURRENT_USER(), CONNECTION_ID()", &[])
+        .await
+        .unwrap()
+        .rows;
+    run_s("INSERT INTO fast_batch_ctx (id) VALUES (1), (2)", &[])
+        .await
+        .unwrap();
+    let ctx_rows = run_s("SELECT who, cu, cid, r FROM fast_batch_ctx ORDER BY id", &[])
+        .await
+        .unwrap()
+        .rows;
+    assert_eq!(ctx_rows.len(), 2);
+    for row in &ctx_rows {
+        assert_eq!(row[0], expected_ctx[0][0], "USER() default must match session principal");
+        assert_eq!(row[1], expected_ctx[0][1], "CURRENT_USER() default must match session principal");
+        assert_eq!(row[2], expected_ctx[0][2], "CONNECTION_ID() default must match session connection id");
+        let Datum::Float64(r) = row[3] else {
+            panic!("expected Float64 from RAND(), got {:?}", row[3]);
+        };
+        assert!((0.0..1.0).contains(&r), "RAND() out of [0, 1): {r}");
+    }
+
+    // 8. In-place UPDATE semantic `rows_changed` & `ON UPDATE CURRENT_TIMESTAMP` parity on
+    //    non-byte-bijective types: Float64 (-0.0 -> 0.0), Decimal (1.0 -> 1.00), Json (1 -> 1.0).
+    run_s(
+        "CREATE TABLE sem_eq_upd ( \
+            id INT PRIMARY KEY, \
+            f DOUBLE NOT NULL, \
+            d DECIMAL(10, 2) NOT NULL, \
+            j JSON NOT NULL, \
+            updated_at TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3) \
+        )",
+        &[],
+    )
+    .await
+    .unwrap();
+    run_s(
+        "INSERT INTO sem_eq_upd (id, f, d, j, updated_at) VALUES (?, ?, ?, ?, ?)",
+        &[
+            Datum::Int64(1),
+            Datum::Float64(-0.0),
+            Datum::Decimal(rust_decimal::Decimal::new(10, 1)), // 1.0
+            Datum::String("1".into()),
+            Datum::String("2024-01-02 03:04:05.123".into()),
+        ],
+    )
+    .await
+    .unwrap();
+    // Run each semantic no-op twice so BOTH execute_fast_write (cold schema cache) and
+    // try_execute_fast_single_write_standalone (warm schema cache) are exercised.
+    for _ in 0..2 {
+        let u_f = run_s(
+            "UPDATE sem_eq_upd SET f = ? WHERE id = ?",
+            &[Datum::Float64(0.0), Datum::Int64(1)],
+        )
+        .await
+        .unwrap();
+        assert_eq!(u_f.rows_affected, 1);
+        assert_eq!(u_f.rows_changed, Some(0), "-0.0 -> 0.0 must report rows_changed = 0");
+
+        let u_d = run_s(
+            "UPDATE sem_eq_upd SET d = ? WHERE id = ?",
+            &[Datum::Decimal(rust_decimal::Decimal::new(100, 2)), Datum::Int64(1)],
+        )
+        .await
+        .unwrap();
+        assert_eq!(u_d.rows_affected, 1);
+        assert_eq!(u_d.rows_changed, Some(0), "1.0 -> 1.00 must report rows_changed = 0");
+
+        let u_j = run_s(
+            "UPDATE sem_eq_upd SET j = ? WHERE id = ?",
+            &[Datum::String("1.0".into()), Datum::Int64(1)],
+        )
+        .await
+        .unwrap();
+        assert_eq!(u_j.rows_affected, 1);
+        assert_eq!(u_j.rows_changed, Some(0), "JSON 1 -> 1.0 must report rows_changed = 0");
+    }
+    let ts_still = run_s("SELECT updated_at FROM sem_eq_upd WHERE id = 1", &[])
+        .await
+        .unwrap()
+        .rows;
+    assert_eq!(
+        ts_still[0][0].to_string_lossy().as_deref(),
+        Some("2024-01-02 03:04:05.123000"),
+        "semantic no-op updates on Float64/Decimal/JSON must NOT fire ON UPDATE CURRENT_TIMESTAMP"
+    );
+    // Real value change MUST report rows_changed = 1 and advance updated_at
+    let u_real = run_s(
+        "UPDATE sem_eq_upd SET f = ? WHERE id = ?",
+        &[Datum::Float64(2.5), Datum::Int64(1)],
+    )
+    .await
+    .unwrap();
+    assert_eq!(u_real.rows_affected, 1);
+    assert_eq!(u_real.rows_changed, Some(1));
+    let ts_adv = run_s("SELECT updated_at FROM sem_eq_upd WHERE id = 1", &[])
+        .await
+        .unwrap()
+        .rows;
+    assert!(ts_adv[0][0].to_string_lossy().unwrap().as_str() > "2024-01-02 03:04:05.123000");
+
     sql.close_session(&t, sid).unwrap();
 }

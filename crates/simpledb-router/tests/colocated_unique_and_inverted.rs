@@ -664,5 +664,134 @@ async fn partitioned_local_unique_btree_and_json_inverted_colocate_on_owning_row
     .await;
     assert_eq!(carol_new["rows"], json!([[303]]));
 
+    // 6. Partitioned CTAS (brand-new partitioned table with local UNIQUE + local JSON Inverted
+    //    indexes populated in the same DDL commit): all rows & index entries MUST route to their
+    //    exact owning partition shards (NOT default_group)!
+    exec_ok(json!({
+        "sql": "CREATE TABLE ctas_accounts ( \
+            tenant_id BIGINT NOT NULL, \
+            id BIGINT NOT NULL, \
+            email VARCHAR(64), \
+            doc JSON, \
+            PRIMARY KEY (tenant_id, id), \
+            UNIQUE KEY uq_ctas_email (tenant_id, email), \
+            KEY inv_ctas_doc (doc) USING INVERTED \
+        ) AS SELECT tenant_id, id, email, doc FROM accounts \
+        PARTITION BY HASH (tenant_id) PARTITIONS 3"
+    }))
+    .await;
+    let ctas_cnt = exec_ok(json!({
+        "sql": "SELECT COUNT(*) FROM ctas_accounts"
+    }))
+    .await;
+    assert_eq!(ctas_cnt["rows"], json!([[12]]));
+    let ctas_uq = exec_ok(json!({
+        "sql": "SELECT id FROM ctas_accounts WHERE tenant_id = 5 AND email = 'shared@x.io'"
+    }))
+    .await;
+    assert_eq!(ctas_uq["rows"], json!([[105]]));
+    let ctas_inv = exec_ok(json!({
+        "sql": "SELECT tenant_id, id FROM ctas_accounts WHERE doc->>'$.city' = 'Kyoto'"
+    }))
+    .await;
+    assert_eq!(ctas_inv["rows"], json!([[1, 101]]));
+    let ctas_dup = exec_raw(json!({
+        "sql": "INSERT INTO ctas_accounts (tenant_id, id, email, doc) VALUES (5, 999, 'shared@x.io', '{}')"
+    }))
+    .await;
+    assert_eq!(ctas_dup.status(), 409, "duplicate on CTAS-populated local UNIQUE index must return 409");
+
+    // Inspect raw shard storage to prove CTAS rows, UNIQUE entries, and Inverted postings span
+    // all 3 partition shards and every index entry is co-located with its owning row shard.
+    let mut ctas_row_shards: std::collections::BTreeMap<Vec<u8>, u64> = Default::default();
+    let mut ctas_uq_shards: Vec<(u64, Vec<u8>)> = Vec::new();
+    let mut ctas_inv_shards: Vec<(u64, Vec<u8>)> = Vec::new();
+    let accounts_tid = accounts_table_id.unwrap();
+    // Identify ctas_accounts table_id (largest table_id > accounts_tid + backfill_tbl)
+    let ctas_snap = cluster1.snapshot(0, None, false).await.unwrap();
+    let mut max_tid = 0u32;
+    let mut shard_entries: Vec<(u64, Vec<(Bytes, Bytes)>)> = Vec::new();
+    for &gid in &data_gids {
+        let (_, progress, _) = cluster1
+            .read_barrier_for(gid, &ctas_snap, vec![], None)
+            .await
+            .unwrap();
+        let access = Access {
+            instance: ctas_snap.instance,
+            ts: ctas_snap.ts,
+            proof: ctas_snap.ticket.guard,
+            tables: vec![],
+            schema: ctas_snap.ticket.schema,
+            epoch: progress.epoch,
+        };
+        let DataReply::Page(entries, has_more) = cluster1
+            .read_group(
+                gid,
+                DataRead::Page {
+                    access,
+                    start: codec::tenant_key_prefix(1),
+                    end: codec::tenant_key_end(1),
+                    rows: 4096,
+                    bytes: 4 << 20,
+                    reverse: false,
+                },
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected DataReply::Page");
+        };
+        assert!(!has_more);
+        for (k, _) in &entries {
+            if let Some((_, tbl_id, _)) = codec::extract_data_table_and_write_ts(k)
+                && k[14] == codec::DATA_TAG_ROW
+                && tbl_id > accounts_tid
+            {
+                max_tid = max_tid.max(tbl_id);
+            }
+        }
+        shard_entries.push((gid, entries));
+    }
+    assert!(max_tid > accounts_tid, "ctas_accounts table_id must be present");
+    let ctas_table_id = max_tid;
+    for (gid, entries) in shard_entries {
+        for (k, v) in entries {
+            if let Some((_, tbl_id, _)) = codec::extract_data_table_and_write_ts(&k)
+                && tbl_id == ctas_table_id
+            {
+                match k[14] {
+                    codec::DATA_TAG_ROW => {
+                        ctas_row_shards.insert(k[15..].to_vec(), gid);
+                    }
+                    codec::DATA_TAG_INDEX => {
+                        ctas_uq_shards.push((gid, v.to_vec()));
+                    }
+                    codec::DATA_TAG_INVERTED => {
+                        ctas_inv_shards.push((gid, k.to_vec()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    assert_eq!(ctas_row_shards.len(), 12, "all 12 CTAS rows must exist across partition shards");
+    let ctas_used_shards: std::collections::BTreeSet<u64> = ctas_row_shards.values().copied().collect();
+    assert_eq!(ctas_used_shards.len(), 3, "CTAS rows must span all 3 partition shards");
+    assert_eq!(ctas_uq_shards.len(), 10, "expected 10 non-NULL CTAS local UNIQUE index entries");
+    for (shard_gid, pk_val) in &ctas_uq_shards {
+        let row_gid = ctas_row_shards
+            .get(pk_val)
+            .expect("CTAS UNIQUE index entry PK must match a CTAS row");
+        assert_eq!(shard_gid, row_gid, "CTAS local UNIQUE key must be co-located with owning row");
+    }
+    assert!(!ctas_inv_shards.is_empty());
+    for (shard_gid, ik) in &ctas_inv_shards {
+        let pk = codec::extract_pk_from_inverted_index_key(ik).unwrap();
+        let row_gid = ctas_row_shards
+            .get(pk)
+            .expect("CTAS Inverted index key PK must match a CTAS row");
+        assert_eq!(shard_gid, row_gid, "CTAS local Inverted key must be co-located with owning row");
+    }
+
     cl.shutdown().await;
 }
