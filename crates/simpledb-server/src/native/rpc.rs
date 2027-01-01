@@ -78,6 +78,7 @@ pub enum SecurityRpcResponse {
 
 pub(super) enum SecurityRpcErr {
     NotFound404,
+    BadRequest400(DbError),
     Other(DbError),
 }
 
@@ -706,6 +707,8 @@ impl Cluster {
             .map_err(|e| {
                 if matches!(&e, DbError::Storage(m) if m.contains("HTTP 404 Not Found")) {
                     SecurityRpcErr::NotFound404
+                } else if matches!(&e, DbError::Storage(m) if m.contains("HTTP 400 Bad Request")) {
+                    SecurityRpcErr::BadRequest400(e)
                 } else {
                     SecurityRpcErr::Other(e)
                 }
@@ -762,7 +765,7 @@ impl Cluster {
                         "Meta leader does not support /internal/v1/security (legacy peer)",
                     ));
                 }
-                Err(SecurityRpcErr::Other(e)) => {
+                Err(SecurityRpcErr::BadRequest400(e) | SecurityRpcErr::Other(e)) => {
                     last_err = e;
                 }
             }

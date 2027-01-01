@@ -1651,13 +1651,15 @@ impl Cluster {
                 "cannot drop built-in default tenant".into(),
             ));
         }
-        let ResultData::DroppedTenant { at, .. } = self
+        let ResultData::DroppedTenant { at, cursor } = self
             .write_group(group, Action::DropTenant { tenant, ts, round })
             .await?
         else {
             return Err(crate::cor_err("unexpected drop_tenant_group reply"));
         };
-        if self.spec.dr.mode == simpledb_common::native::Mode::Strict {
+        if self.spec.dr.mode == simpledb_common::native::Mode::Strict
+            && cursor.protected_index < at.index
+        {
             let proof = self
                 .wait_strict_protected(at, round, Duration::from_secs(15))
                 .await?;
@@ -1673,25 +1675,15 @@ impl Cluster {
         Ok(at)
     }
 
-    /// Coordinate cluster-wide tenant fencing, in-flight 2PC settlement, and deterministic
-    /// `Action::DropTenant` fan-out across all active Data Raft groups.
-    pub async fn drop_tenant_all_groups(&self, tenant: simpledb_common::TenantId) -> DbResult<u64> {
+    async fn settle_unfinished_tenant_txns(
+        &self,
+        tenant: simpledb_common::TenantId,
+        group_ids: &[u64],
+    ) -> DbResult<()> {
         use futures::{StreamExt, TryStreamExt, stream};
         use simpledb_storage::engine::native::transaction::{Protocol, Status};
 
-        if tenant == 0 || tenant == simpledb_common::DEFAULT_TENANT_ID {
-            return Err(DbError::Forbidden(
-                "cannot drop built-in default tenant".into(),
-            ));
-        }
-        // 1. Immediately fence active sessions, queries, txns, distributed row locks, and
-        //    coprocessor cache entries for `tenant` across all cluster nodes (including non-Meta).
-        self.broadcast_fence_tenant(tenant).await;
-
-        let group_ids: Vec<u64> = self.spec.groups().skip(1).map(|g| g.id).collect();
-        // 2. Settle any unfinished 2PC transactions belonging to `tenant` before dropping shards
-        //    so cross-shard DR archive audits never observe half-settled tenant transactions.
-        let pending = stream::iter(group_ids.clone())
+        let pending = stream::iter(group_ids.iter().copied())
             .map(|g| async move {
                 match self.read_group(g, DataRead::Unfinished).await? {
                     DataReply::Unfinished(v) => Ok::<_, DbError>(v),
@@ -1701,12 +1693,18 @@ impl Cluster {
             .buffer_unordered(16)
             .try_collect::<Vec<_>>()
             .await?;
-        let tenant_jobs: BTreeMap<Uuid, Status> = pending
-            .into_iter()
-            .flatten()
-            .filter(|s| s.plan().tenant == tenant)
-            .map(|s| (s.plan().id, s))
-            .collect();
+        let mut tenant_jobs: BTreeMap<Uuid, Status> = BTreeMap::new();
+        for s in pending.into_iter().flatten() {
+            if s.plan().tenant != tenant {
+                continue;
+            }
+            let id = s.plan().id;
+            // Prefer `Status::Final` over `Status::Prepared` if the primary already decided
+            // while a secondary still reports `Prepared`, preserving 2PC atomicity.
+            if !matches!(tenant_jobs.get(&id), Some(Status::Final { .. })) {
+                tenant_jobs.insert(id, s);
+            }
+        }
         if !tenant_jobs.is_empty() {
             stream::iter(tenant_jobs.into_values())
                 .map(|s| async move {
@@ -1723,75 +1721,127 @@ impl Cluster {
                 .try_collect::<Vec<_>>()
                 .await?;
         }
+        Ok(())
+    }
+
+    /// Coordinate cluster-wide tenant fencing, in-flight 2PC settlement, and deterministic
+    /// `Action::DropTenant` fan-out across all active Data Raft groups.
+    pub async fn drop_tenant_all_groups(&self, tenant: simpledb_common::TenantId) -> DbResult<u64> {
+        use futures::{StreamExt, TryStreamExt, stream};
+
+        if tenant == 0 || tenant == simpledb_common::DEFAULT_TENANT_ID {
+            return Err(DbError::Forbidden(
+                "cannot drop built-in default tenant".into(),
+            ));
+        }
+        // 1. Immediately fence active sessions, queries, txns, distributed row locks, and
+        //    coprocessor cache entries for `tenant` across all cluster nodes (including non-Meta).
+        self.broadcast_fence_tenant(tenant).await;
+
+        let group_ids: Vec<u64> = self.spec.groups().skip(1).map(|g| g.id).collect();
+        // 2. Settle any unfinished 2PC transactions belonging to `tenant` before dropping shards
+        //    so cross-shard DR archive audits never observe half-settled tenant transactions.
+        self.settle_unfinished_tenant_txns(tenant, &group_ids)
+            .await?;
 
         // 3. Fan out `Action::DropTenant` across every Data Raft group, retrying cleanly on
-        //    concurrent round seals or shard timestamp advances.
+        //    concurrent round seals, racing 2PC prewrites, or shard timestamp advances.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        let all_groups = Arc::new(group_ids.clone());
         let drop_timestamps: Vec<u64> = stream::iter(group_ids)
-            .map(|gid| async move {
-                let mut backoff = Duration::from_millis(15);
-                loop {
-                    let DataReply::Progress(_, f) =
-                        self.read_group(gid, DataRead::Progress).await?
-                    else {
-                        return Err(crate::cor_err("unexpected progress reply"));
-                    };
-                    if f.closing.is_some() {
-                        if tokio::time::Instant::now() >= deadline {
-                            return Err(crate::busy_err(
-                                "waiting for closing round before tenant drop",
-                            ));
-                        }
-                        tokio::time::sleep(backoff).await;
-                        backoff = (backoff * 2).min(Duration::from_millis(150));
-                        continue;
-                    }
-                    let floor = f.timestamp.max(f.read_floor).max(f.gc);
-                    let ticket = self
-                        .timestamp(super::Demand {
-                            floor,
-                            ..Default::default()
-                        })
-                        .await?;
-                    if ticket.sealing || ticket.round != f.round {
-                        if tokio::time::Instant::now() >= deadline {
-                            return Err(crate::busy_err(
-                                "waiting for active recovery round before tenant drop",
-                            ));
-                        }
-                        tokio::time::sleep(backoff).await;
-                        backoff = (backoff * 2).min(Duration::from_millis(150));
-                        continue;
-                    }
-                    let drop_ts = ticket.guard.next_commit(ticket.first.max(f.timestamp))?;
-                    if f.clock
-                        .is_some_and(|c| c.next_commit(drop_ts.saturating_sub(1)).is_err())
-                    {
-                        let _ = self
-                            .write_group(
-                                gid,
-                                Action::ReadFloor {
-                                    proof: ticket.guard,
-                                    observed: 0,
-                                },
-                            )
-                            .await;
-                    }
-                    match self.drop_tenant_group(gid, tenant, drop_ts, ticket.round).await {
-                        Ok(_) => return Ok::<_, DbError>(drop_ts),
-                        Err(e)
-                            if (matches!(
-                                &e,
-                                DbError::ServerBusy(_)
-                                    | DbError::WriteConflict(_)
-                                    | DbError::WriterFenced
-                            )) && tokio::time::Instant::now() < deadline =>
-                        {
-                            tracing::debug!(group = gid, tenant, %e, "retrying drop_tenant_group");
+            .map(|gid| {
+                let all_groups = Arc::clone(&all_groups);
+                async move {
+                    let mut backoff = Duration::from_millis(15);
+                    loop {
+                        let DataReply::Progress(_, f) =
+                            self.read_group(gid, DataRead::Progress).await?
+                        else {
+                            return Err(crate::cor_err("unexpected progress reply"));
+                        };
+                        if f.closing.is_some() {
+                            if tokio::time::Instant::now() >= deadline {
+                                return Err(crate::busy_err(
+                                    "waiting for closing round before tenant drop",
+                                ));
+                            }
                             tokio::time::sleep(backoff).await;
                             backoff = (backoff * 2).min(Duration::from_millis(150));
+                            continue;
                         }
-                        Err(e) => return Err(e),
+                        let floor = f.timestamp.max(f.read_floor).max(f.gc);
+                        let ticket = self
+                            .timestamp(super::Demand {
+                                floor,
+                                ..Default::default()
+                            })
+                            .await?;
+                        if ticket.sealing || ticket.round != f.round {
+                            if tokio::time::Instant::now() >= deadline {
+                                return Err(crate::busy_err(
+                                    "waiting for active recovery round before tenant drop",
+                                ));
+                            }
+                            tokio::time::sleep(backoff).await;
+                            backoff = (backoff * 2).min(Duration::from_millis(150));
+                            continue;
+                        }
+                        let drop_ts = ticket.guard.next_commit(ticket.first.max(f.timestamp))?;
+                        if f.clock
+                            .is_some_and(|c| c.next_commit(drop_ts.saturating_sub(1)).is_err())
+                        {
+                            let _ = self
+                                .write_group(
+                                    gid,
+                                    Action::ReadFloor {
+                                        proof: ticket.guard,
+                                        observed: 0,
+                                    },
+                                )
+                                .await;
+                        }
+                        match self
+                            .drop_tenant_group(gid, tenant, drop_ts, ticket.round)
+                            .await
+                        {
+                            Ok(_) => return Ok::<_, DbError>(drop_ts),
+                            Err(DbError::ServerBusy(ref msg))
+                                if msg.contains("unfinished tenant transactions pending")
+                                    && tokio::time::Instant::now() < deadline =>
+                            {
+                                tracing::debug!(
+                                    group = gid,
+                                    tenant,
+                                    "settling racing 2PC transactions before retrying drop_tenant_group"
+                                );
+                                if let Err(se) = self
+                                    .settle_unfinished_tenant_txns(tenant, &all_groups)
+                                    .await
+                                {
+                                    tracing::debug!(
+                                        group = gid,
+                                        tenant,
+                                        %se,
+                                        "re-settling unfinished tenant txns pending"
+                                    );
+                                }
+                                tokio::time::sleep(backoff).await;
+                                backoff = (backoff * 2).min(Duration::from_millis(150));
+                            }
+                            Err(e)
+                                if (matches!(
+                                    &e,
+                                    DbError::ServerBusy(_)
+                                        | DbError::WriteConflict(_)
+                                        | DbError::WriterFenced
+                                )) && tokio::time::Instant::now() < deadline =>
+                            {
+                                tracing::debug!(group = gid, tenant, %e, "retrying drop_tenant_group");
+                                tokio::time::sleep(backoff).await;
+                                backoff = (backoff * 2).min(Duration::from_millis(150));
+                            }
+                            Err(e) => return Err(e),
+                        }
                     }
                 }
             })

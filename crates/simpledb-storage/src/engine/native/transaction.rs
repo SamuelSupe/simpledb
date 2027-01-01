@@ -374,35 +374,19 @@ impl Transactions {
     pub(super) fn published(&mut self, through: u64) {
         self.private.retain(|_, i| *i > through);
     }
-    /// Deterministically purge any pending 2PC prewrites, key locks, and unpublished private
-    /// entries belonging to `tenant`. Returns `(removed_prewrite_bytes, had_prepared)`.
-    pub(super) fn purge_tenant(&mut self, tenant: Tid) -> (u64, bool) {
-        let mut removed_bytes = 0u64;
-        let to_remove: Vec<Uuid> = self
-            .redo
-            .keys()
-            .copied()
-            .filter(|id| self.records.get(id).is_some_and(|s| s.plan().tenant == tenant))
-            .collect();
-        let had_prepared = !to_remove.is_empty();
-        for tx_id in to_remove {
-            if let Some(intent) = self.redo.remove(&tx_id) {
-                for op in &intent.writes {
-                    removed_bytes = removed_bytes.saturating_add(op.approx_bytes() as u64);
-                    self.locks.remove(op.key());
-                }
-            }
-            self.records.remove(&tx_id);
-            self.incomplete.remove(&tx_id);
-        }
-        if had_prepared {
-            self.completed_indexed = false;
-            self.completed_one.clear();
-            self.completed_two.clear();
-        }
-        self.private
-            .retain(|k, _| extract_tenant_id(k) != Some(tenant));
-        (removed_bytes, had_prepared)
+    /// Returns true if any transaction belonging to `tenant` is still unfinished
+    /// (`Status::Prepared` or `Status::Final { complete: false }`).
+    /// `Action::DropTenant` refuses to commit while unfinished 2PC transactions exist on the
+    /// shard so coordinators and DR seals can deterministically settle them without hitting
+    /// permanent `"prewrite absent"` errors.
+    pub(super) fn has_unfinished_for_tenant(&self, tenant: Tid) -> bool {
+        self.incomplete
+            .iter()
+            .any(|id| self.records.get(id).is_some_and(|s| s.plan().tenant == tenant))
+            || self
+                .redo
+                .keys()
+                .any(|id| self.records.get(id).is_some_and(|s| s.plan().tenant == tenant))
     }
     fn ensure_completed_index(&mut self) {
         if self.completed_indexed {

@@ -1109,15 +1109,24 @@ impl DataMachine {
                     });
                 }
                 if core.state.read().2.dropped_tenants.contains_key(&tenant) {
+                    // In Mode::Strict, `Manifest.dropped_tenants` is only populated inside
+                    // `expose()` after `Action::Protect` proved S3 durability, so returning
+                    // `index: cur.protected_index` guarantees `cursor.protected_index >= at.index`
+                    // and callers will not hang waiting for a fresh Strict archive mark in a newer round.
                     let drop_pos = Position {
                         group: self.group.uuid,
-                        index: cur.protected_index.max(1),
+                        index: cur.protected_index,
                         term: at.term,
                     };
                     return Ok(ResultData::DroppedTenant {
                         at: drop_pos,
                         cursor: Box::new(state.cursor.clone()),
                     });
+                }
+                if state.transactions.has_unfinished_for_tenant(tenant) {
+                    return Err(E::ServerBusy(
+                        "unfinished tenant transactions pending".into(),
+                    ));
                 }
                 if ts == 0 || ts <= cur.gc {
                     return Err(reject("drop timestamp below safe point"));
@@ -1132,8 +1141,6 @@ impl DataMachine {
                     .lsn
                     .checked_add(1)
                     .ok_or_else(|| reject("LSN exhausted"))?;
-                let (removed_prewrite_bytes, had_prepared) = state.transactions.purge_tenant(tenant);
-                cur.prewrite_bytes = cur.prewrite_bytes.saturating_sub(removed_prewrite_bytes);
                 let drop_key = simpledb_common::codec::tenant_key_prefix(tenant);
                 let created_ms = ts >> 18;
                 let bytes = 64u64;
@@ -1190,11 +1197,7 @@ impl DataMachine {
                         }
                     }
                 }
-                if had_prepared {
-                    state.strict.catalog(at, lsn);
-                } else {
-                    state.strict.local(at, lsn);
-                }
+                state.strict.local(at, lsn);
                 return Ok(ResultData::DroppedTenant {
                     at,
                     cursor: Box::new(state.cursor.clone()),
@@ -1383,6 +1386,11 @@ impl DataMachine {
                     return Err(reject("too many folded receipts in fast wave entry"));
                 }
                 if is_tenant_dropped(state, core, e.tenant) {
+                    let multi_tenant =
+                        entries.len() > 1 && entries.iter().any(|x| x.tenant != entries[0].tenant);
+                    if multi_tenant {
+                        return Err(E::WriterFenced);
+                    }
                     return Err(E::TenantSuspended(format!(
                         "tenant {} has been dropped",
                         e.tenant
@@ -1530,6 +1538,11 @@ impl DataMachine {
                     instance_min_start.push((b.instance, start_ts));
                 }
                 if is_tenant_dropped(state, core, b.tenant) {
+                    let multi_tenant =
+                        batches.len() > 1 && batches.iter().any(|x| x.tenant != batches[0].tenant);
+                    if multi_tenant {
+                        return Err(E::WriterFenced);
+                    }
                     return Err(E::TenantSuspended(format!(
                         "tenant {} has been dropped",
                         b.tenant

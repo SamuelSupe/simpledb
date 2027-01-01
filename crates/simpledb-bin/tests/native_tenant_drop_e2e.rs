@@ -584,12 +584,24 @@ async fn native_3node_tenant_drop_fencing_purge_reclamation_and_restart() {
     assert_eq!(c.query(leader, "tenant_a", &key_a1, create_ddl).await.0, 200);
     assert_eq!(c.query(leader, "tenant_b", &key_b, create_ddl).await.0, 200);
 
-    // Populate `tenant_a` with multi-KB rows across all 3 shards (so SST reclamation is substantial)
-    // and `tenant_b` with distinct rows across all 3 shards.
-    let big_pad = "X".repeat(1200);
+    // Populate `tenant_a` with multi-KB incompressible rows across all 3 shards (so Zstd-compressed
+    // SST reclamation is large and unambiguous) and `tenant_b` with distinct rows across all 3 shards.
+    let incompressible = |seed: u64, len: usize| -> String {
+        const ALPHABET: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+        let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1);
+        let mut out = String::with_capacity(len);
+        for _ in 0..len {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            out.push(ALPHABET[(x as usize) % ALPHABET.len()] as char);
+        }
+        out
+    };
     for id in 1..=24i64 {
+        let pad = incompressible(id as u64, 1800);
         let sql_a = format!(
-            "INSERT INTO items (id, email, payload, doc) VALUES ({id}, 'a{id}@acme.test', '{big_pad}', '{{\"city\":\"Tokyo\",\"rank\":{id}}}')"
+            "INSERT INTO items (id, email, payload, doc) VALUES ({id}, 'a{id}@acme.test', '{pad}', '{{\"city\":\"Tokyo\",\"rank\":{id}}}')"
         );
         let (st, body) = c.query(leader, "tenant_a", &key_a1, &sql_a).await;
         assert_eq!(st, 200, "tenant_a insert {id} failed: {body}");
@@ -606,8 +618,8 @@ async fn native_3node_tenant_drop_fencing_purge_reclamation_and_restart() {
     c.running[&leader].cluster.flush_all_groups().await.unwrap();
     let sst_bytes_before_drop = c.total_live_sst_bytes().await;
     assert!(
-        sst_bytes_before_drop > 0,
-        "flushed SST bytes must be > 0 before drop"
+        sst_bytes_before_drop > 16_384,
+        "flushed SST bytes must reflect tenant_a incompressible data before drop, got {sst_bytes_before_drop}"
     );
     assert!(
         c.any_sst_references_tenant(tid_a).await,
@@ -616,8 +628,9 @@ async fn native_3node_tenant_drop_fencing_purge_reclamation_and_restart() {
 
     // Also insert additional rows into active MemTable for `tenant_a` so BOTH MemTable & SSTs hold data.
     for id in 25..=30i64 {
+        let pad = incompressible(id as u64, 1800);
         let sql_a = format!(
-            "INSERT INTO items (id, email, payload, doc) VALUES ({id}, 'a{id}@acme.test', '{big_pad}', '{{\"city\":\"Berlin\",\"rank\":{id}}}')"
+            "INSERT INTO items (id, email, payload, doc) VALUES ({id}, 'a{id}@acme.test', '{pad}', '{{\"city\":\"Berlin\",\"rank\":{id}}}')"
         );
         assert_eq!(c.query(leader, "tenant_a", &key_a1, &sql_a).await.0, 200);
     }
@@ -1022,8 +1035,18 @@ async fn native_3node_strict_mode_tenant_drop_and_dr_replay() {
     // Capture spec + object store, shut down live nodes cleanly, and run offline S3 DR replay!
     let spec = c.spec.clone();
     let obj_store = c.obj_store.clone();
-    // Publish a clean final DR cut before shutdown so Meta's slug deletion is archived too.
+    // Publish a clean final DR cut before shutdown so Meta's slug deletion is archived too
+    // and all shards advance to `round + 1` with `strict_delta == false`.
     c.running[&leader].cluster.publish_round(true).await.unwrap();
+    // Verify idempotent crash-recovery retry of `drop_tenant_all_groups` in `round + 1`
+    // completes promptly without hanging in `wait_strict_protected`!
+    timeout(
+        Duration::from_secs(5),
+        c.running[&leader].cluster.drop_tenant_all_groups(tid_drop),
+    )
+    .await
+    .expect("idempotent Mode::Strict drop_tenant_all_groups retry in round+1 must not hang")
+    .unwrap();
     // Wait until all nodes see shutdown cleanly (keeping mock S3 alive for offline DR replay!).
     let ThreeNodeCluster {
         mut running,

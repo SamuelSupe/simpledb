@@ -2303,7 +2303,7 @@ async fn strict_mode_fast_wave_fast_batch_hold_private_record_strict_journal_and
 async fn drop_tenant_purges_all_key_classes_reclaims_sst_space_and_survives_checkpoint() {
     use simpledb_common::{Datum, codec, jsonb::CanonicalJsonVal, native::ClockGuard};
     use gate::{Barrier, Decision, Operation};
-    use transaction::{Participant, Plan, Protocol, Step};
+    use transaction::{Participant, Plan, Protocol, Status, Step};
 
     let s = spec(Mode::Balanced);
     let store = Osc::new(&simpledb_common::config::ObjectStoreConfig::Memory).unwrap();
@@ -2465,7 +2465,18 @@ async fn drop_tenant_purges_all_key_classes_reclaims_sst_space_and_survives_chec
         key: t2_2pc_key.clone(),
         value: B::from_static(b"pending-2pc"),
     }];
-    let g3_uuid = s.groups().nth(2).unwrap().uuid;
+    // Create a second shard (`m3`) to test cross-shard 2PC settlement before DropTenant:
+    // Action::DropTenant MUST refuse while Prepared or incomplete Final transactions exist
+    // so racing 2PC never hits permanent "prewrite absent" or bricks Freeze/Seal.
+    let g3 = s.groups().nth(2).unwrap();
+    let m3 = DataMachine::new(&s, g3.clone(), StorageConfig::default(), store.clone(), None)
+        .await
+        .unwrap();
+    init(&s, &m3).await;
+    step(&m3, 3, Action::Activate { decision: act }).await.unwrap();
+    step(&m3, 4, protect(&m3, 3)).await.unwrap();
+    let mut m3_i = 5u64;
+
     let plan2 = Plan {
         id: Uuid::new_v4(),
         tenant: 2,
@@ -2482,28 +2493,160 @@ async fn drop_tenant_purges_all_key_classes_reclaims_sst_space_and_survives_chec
                 m.group.id,
                 Participant::new(m.group.uuid, 1, &t2_2pc_writes).unwrap(),
             ),
-            (3, Participant::new(g3_uuid, 1, &t2_2pc_writes).unwrap()),
+            (g3.id, Participant::new(g3.uuid, 1, &t2_2pc_writes).unwrap()),
         ]),
         created_ms: 10,
         resolve_after_ms: 60_000,
         key_baselines: BTreeMap::new(),
     };
-    step(
+    let ResultData::Transaction(tr_primary) = step(
         &m,
         i,
         Action::Transaction(Box::new(Step::Start {
-            plan: plan2,
-            writes: t2_2pc_writes,
+            plan: plan2.clone(),
+            writes: t2_2pc_writes.clone(),
             expected_lsn: 4,
             min_commit: 109,
         })),
     )
     .await
+    .unwrap()
+    else {
+        panic!("expected primary Prepared");
+    };
+    let Status::Prepared(_, w_primary) = *tr_primary else {
+        panic!("expected Status::Prepared on primary");
+    };
+    i += 1;
+
+    let ResultData::Transaction(tr_sec) = step(
+        &m3,
+        m3_i,
+        Action::Transaction(Box::new(Step::Start {
+            plan: plan2.clone(),
+            writes: t2_2pc_writes.clone(),
+            expected_lsn: 0,
+            min_commit: 109,
+        })),
+    )
+    .await
+    .unwrap()
+    else {
+        panic!("expected secondary Prepared");
+    };
+    let Status::Prepared(_, w_sec) = *tr_sec else {
+        panic!("expected Status::Prepared on secondary");
+    };
+    m3_i += 1;
+    assert!(m.cursor().prewrite_bytes > 0);
+    assert!(m3.cursor().prewrite_bytes > 0);
+
+    // DropTenant MUST refuse while Prepared prewrites exist on primary or secondary.
+    assert!(matches!(
+        step(
+            &m,
+            i,
+            Action::DropTenant {
+                tenant: 2,
+                ts: 121,
+                round: 1
+            }
+        )
+        .await,
+        Err(E::ServerBusy(_))
+    ));
+    i += 1;
+    assert!(matches!(
+        step(
+            &m3,
+            m3_i,
+            Action::DropTenant {
+                tenant: 2,
+                ts: 121,
+                round: 1
+            }
+        )
+        .await,
+        Err(E::ServerBusy(_))
+    ));
+    m3_i += 1;
+
+    // Decide commit on primary (`Status::Final { complete: false }`): DropTenant STILL refuses
+    // on both primary and secondary until secondary resolves and primary completes!
+    let ResultData::Transaction(tr_dec) = step(
+        &m,
+        i,
+        Action::Transaction(Box::new(Step::Decide {
+            plan: plan2.clone(),
+            commit: Some(115),
+            prepared: BTreeMap::from([(m.group.id, w_primary), (g3.id, w_sec)]),
+        })),
+    )
+    .await
+    .unwrap()
+    else {
+        panic!("expected primary Verdict");
+    };
+    let Status::Final {
+        verdict,
+        complete: false,
+        ..
+    } = *tr_dec
+    else {
+        panic!("expected incomplete Final on primary");
+    };
+    i += 1;
+    assert!(matches!(
+        step(
+            &m,
+            i,
+            Action::DropTenant {
+                tenant: 2,
+                ts: 121,
+                round: 1
+            }
+        )
+        .await,
+        Err(E::ServerBusy(_))
+    ));
+    i += 1;
+
+    // Secondary resolves cleanly (no "prewrite absent"!) and primary completes.
+    let ResultData::Transaction(tr_res) = step(
+        &m3,
+        m3_i,
+        Action::Transaction(Box::new(Step::Resolve(verdict))),
+    )
+    .await
+    .unwrap()
+    else {
+        panic!("expected secondary Resolve Final");
+    };
+    let Status::Final {
+        local: app_sec,
+        complete: true,
+        ..
+    } = *tr_res
+    else {
+        panic!("expected complete Final on secondary");
+    };
+    m3_i += 1;
+    step(
+        &m,
+        i,
+        Action::Transaction(Box::new(Step::Complete {
+            tx: plan2.id,
+            proofs: BTreeMap::from([(g3.id, app_sec)]),
+        })),
+    )
+    .await
     .unwrap();
     i += 1;
-    assert!(m.cursor().prewrite_bytes > 0);
+    assert_eq!(m.cursor().prewrite_bytes, 0);
+    assert_eq!(m3.cursor().prewrite_bytes, 0);
 
-    // Apply Action::DropTenant { tenant: 2, ts: 121, round: 1 }.
+    // Now Action::DropTenant { tenant: 2, ts: 121, round: 1 } succeeds on both shards
+    // and purges the committed 2PC key too!
     let drop_ts = 121u64;
     let ResultData::DroppedTenant { at: drop_at, .. } = step(
         &m,
@@ -2521,6 +2664,18 @@ async fn drop_tenant_purges_all_key_classes_reclaims_sst_space_and_survives_chec
     };
     assert_eq!(drop_at.index, i);
     i += 1;
+    step(
+        &m3,
+        m3_i,
+        Action::DropTenant {
+            tenant: 2,
+            ts: drop_ts,
+            round: 1,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(m3.view().get_raw(&t2_2pc_key, drop_ts).await.unwrap(), None);
 
     // Immediate post-drop invariants:
     assert_eq!(m.tenant_storage_bytes(2), 0);
@@ -2578,6 +2733,115 @@ async fn drop_tenant_purges_all_key_classes_reclaims_sst_space_and_survives_chec
     assert!(matches!(
         step(&m, i, Action::Batch(late)).await,
         Err(E::TenantSuspended(_))
+    ));
+    i += 1;
+
+    // Multi-tenant vs single-tenant FastWave / FastBatchWave error isolation:
+    // single-tenant dropped waves return TenantSuspended, while multi-tenant waves return
+    // WriterFenced so healthy tenants fall back independently without error leakage.
+    let fast_inst = Uuid::new_v4();
+    let t3_late = codec::encode_row_key(3, 30, &[Datum::Int64(77)]);
+    assert!(matches!(
+        step(
+            &m,
+            i,
+            Action::FastWave {
+                round: 1,
+                epoch: 1,
+                schema: 1,
+                guard: clock,
+                expected_lsn: m.cursor().lsn,
+                created_ms: 11,
+                entries: vec![FastWaveEntry {
+                    tenant: 2,
+                    instance: fast_inst,
+                    commit_ts: drop_ts + 2,
+                    row_key: Some(t2_row_mem.clone()),
+                    row_val: Some(B::from_static(b"z")),
+                    receipt_key: B::new(),
+                    receipt_val: B::new(),
+                    extra_receipts: Vec::new(),
+                }],
+            }
+        )
+        .await,
+        Err(E::TenantSuspended(_))
+    ));
+    i += 1;
+    assert!(matches!(
+        step(
+            &m,
+            i,
+            Action::FastWave {
+                round: 1,
+                epoch: 1,
+                schema: 1,
+                guard: clock,
+                expected_lsn: m.cursor().lsn,
+                created_ms: 11,
+                entries: vec![
+                    FastWaveEntry {
+                        tenant: 3,
+                        instance: fast_inst,
+                        commit_ts: drop_ts + 2,
+                        row_key: Some(t3_late.clone()),
+                        row_val: Some(B::from_static(b"ok")),
+                        receipt_key: B::new(),
+                        receipt_val: B::new(),
+                        extra_receipts: Vec::new(),
+                    },
+                    FastWaveEntry {
+                        tenant: 2,
+                        instance: fast_inst,
+                        commit_ts: drop_ts + 4,
+                        row_key: Some(t2_row_mem.clone()),
+                        row_val: Some(B::from_static(b"z")),
+                        receipt_key: B::new(),
+                        receipt_val: B::new(),
+                        extra_receipts: Vec::new(),
+                    },
+                ],
+            }
+        )
+        .await,
+        Err(E::WriterFenced)
+    ));
+    i += 1;
+    assert!(matches!(
+        step(
+            &m,
+            i,
+            Action::FastBatchWave {
+                round: 1,
+                epoch: 1,
+                schema: 1,
+                guard: clock,
+                expected_lsn: m.cursor().lsn,
+                created_ms: 11,
+                batches: vec![
+                    FastBatchEntry {
+                        tenant: 3,
+                        instance: fast_inst,
+                        commit_ts: drop_ts + 2,
+                        rows: vec![(t3_late.clone(), B::from_static(b"ok"))],
+                        extra_writes: Vec::new(),
+                        receipt_key: B::new(),
+                        receipt_val: B::new(),
+                    },
+                    FastBatchEntry {
+                        tenant: 2,
+                        instance: fast_inst,
+                        commit_ts: drop_ts + 4,
+                        rows: vec![(t2_row_mem.clone(), B::from_static(b"z"))],
+                        extra_writes: Vec::new(),
+                        receipt_key: B::new(),
+                        receipt_val: B::new(),
+                    },
+                ],
+            }
+        )
+        .await,
+        Err(E::WriterFenced)
     ));
     i += 1;
 
@@ -2892,5 +3156,63 @@ async fn strict_mode_drop_tenant_holds_until_protect_and_replays_cleanly_without
     assert_eq!(
         replayed.view().get_raw(&t3_k1, 111).await.unwrap().unwrap(),
         b"t3-protected".as_slice()
+    );
+
+    // Crash-recovery / retry safety in Mode::Strict after a full DR cut advances to round 2:
+    // retrying Action::DropTenant(2) in round 2 MUST return an already-protected position
+    // (`cursor.protected_index >= at.index`) with ZERO new strict journal marks so callers do
+    // not hang in `wait_strict_protected`.
+    let cut = crate::backup::Cut {
+        identity: s.identity,
+        at: Position {
+            group: m.meta,
+            index: 10,
+            term: 1,
+        },
+        round: 1,
+        timestamp: 200,
+        layout: 1,
+        schema: 1,
+        groups: BTreeMap::from([(m.group.id, m.group.uuid)]),
+    };
+    step(&m, 11, Action::Close(cut.clone())).await.unwrap();
+    step(&m, 12, Action::Seal(cut)).await.unwrap();
+    let p_full = Published {
+        strict_delta: false,
+        identity: s.identity,
+        sequence: 6,
+        round: 1,
+        manifest: [11; 32],
+        through: BTreeMap::from([(m.group.uuid, 12)]),
+    };
+    step(&m, 13, Action::Protect(p_full)).await.unwrap();
+    assert_eq!(m.cursor().round, 2);
+    let ResultData::DroppedTenant {
+        at: retry_at,
+        cursor: retry_cur,
+    } = step(
+        &m,
+        14,
+        Action::DropTenant {
+            tenant: 2,
+            ts: 205,
+            round: 2,
+        },
+    )
+    .await
+    .unwrap()
+    else {
+        panic!("expected idempotent DroppedTenant in round 2");
+    };
+    assert!(
+        retry_cur.protected_index >= retry_at.index,
+        "idempotent retry of already-exposed Strict drop must satisfy protected_index ({}) >= at.index ({})",
+        retry_cur.protected_index,
+        retry_at.index
+    );
+    let w_r2 = m.strict_window(12, 2).unwrap();
+    assert!(
+        w_r2.is_empty(),
+        "idempotent retry in round 2 must NOT record any new strict mark"
     );
 }

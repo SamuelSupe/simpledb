@@ -1103,7 +1103,10 @@ impl Cluster {
                     let rpc_timeout = rem.clamp(Duration::from_millis(100), Duration::from_millis(500));
                     match self.send_security_rpc(peer_id, &req, rpc_timeout).await {
                         Ok(super::rpc::SecurityRpcResponse::Ack { .. })
-                        | Err(super::rpc::SecurityRpcErr::NotFound404) => break,
+                        | Err(
+                            super::rpc::SecurityRpcErr::NotFound404
+                            | super::rpc::SecurityRpcErr::BadRequest400(_),
+                        ) => break,
                         Ok(other) => {
                             tracing::debug!(peer = peer_id, tenant_id, ?other, "unexpected FenceTenant reply");
                         }
@@ -1532,7 +1535,10 @@ impl Cluster {
                                 "unexpected InvalidateSecurityEpoch reply"
                             );
                         }
-                        Err(super::rpc::SecurityRpcErr::Other(e)) => {
+                        Err(
+                            super::rpc::SecurityRpcErr::BadRequest400(e)
+                            | super::rpc::SecurityRpcErr::Other(e),
+                        ) => {
                             tracing::debug!(
                                 peer = peer_id,
                                 %e,
